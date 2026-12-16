@@ -308,6 +308,11 @@ required-features = ["experimental", "default"]
 harness = false
 
 [[bench]]
+name = "fsst"
+required-features = ["arrow", "zstd"]
+harness = false
+
+[[bench]]
 name = "bit_packing"
 required-features = ["experimental", "default"]
 harness = false
