@@ -8,11 +8,12 @@ use crate::arrow::buffer::offset_buffer::OffsetBuffer;
 use crate::arrow::decoder::{DeltaByteArrayDecoder, DictIndexDecoder};
 use crate::arrow::record_reader::GenericRecordReader;
 use crate::arrow::schema::parquet_to_arrow_field;
-use crate::basic::{ConvertedType, Encoding};
+use crate::basic::{ConvertedType, Encoding, SymbolTableType};
 use crate::column::page::PageIterator;
 use crate::column::reader::decoder::ColumnValueDecoder;
 use crate::data_type::Int32Type;
 use crate::encodings::decoding::{Decoder, DeltaBitPackDecoder};
+use crate::encodings::fsst::{FsstPage, FsstTable, fsst_table};
 use crate::errors::{ParquetError, Result};
 use crate::schema::types::ColumnDescPtr;
 use crate::util::utf8::check_utf8_value_start;
@@ -174,6 +175,7 @@ impl<I: OffsetSizeTrait> ArrayReader for ByteArrayReader<I> {
 /// A [`ColumnValueDecoder`] for variable length byte arrays
 struct ByteArrayColumnValueDecoder<I: OffsetSizeTrait> {
     dict: Option<OffsetBuffer<I>>,
+    symbol_table: Option<Arc<FsstTable>>,
     decoder: Option<ByteArrayDecoder>,
     validate_utf8: bool,
 }
@@ -185,6 +187,7 @@ impl<I: OffsetSizeTrait> ColumnValueDecoder for ByteArrayColumnValueDecoder<I> {
         let validate_utf8 = desc.converted_type() == ConvertedType::UTF8;
         Self {
             dict: None,
+            symbol_table: None,
             decoder: None,
             validate_utf8,
         }
@@ -223,6 +226,11 @@ impl<I: OffsetSizeTrait> ColumnValueDecoder for ByteArrayColumnValueDecoder<I> {
         Ok(())
     }
 
+    fn set_symbol_table(&mut self, buf: Bytes, table_type: SymbolTableType) -> Result<()> {
+        self.symbol_table = Some(Arc::new(FsstTable::parse(&buf, table_type)?));
+        Ok(())
+    }
+
     fn set_data(
         &mut self,
         encoding: Encoding,
@@ -236,6 +244,7 @@ impl<I: OffsetSizeTrait> ColumnValueDecoder for ByteArrayColumnValueDecoder<I> {
             num_levels,
             num_values,
             self.validate_utf8,
+            self.symbol_table.as_ref(),
         )?);
         Ok(())
     }
@@ -265,6 +274,7 @@ pub enum ByteArrayDecoder {
     Dictionary(ByteArrayDecoderDictionary),
     DeltaLength(ByteArrayDecoderDeltaLength),
     DeltaByteArray(ByteArrayDecoderDelta),
+    Fsst(ByteArrayDecoderFsst),
 }
 
 impl ByteArrayDecoder {
@@ -274,6 +284,7 @@ impl ByteArrayDecoder {
         num_levels: usize,
         num_values: Option<usize>,
         validate_utf8: bool,
+        symbol_table: Option<&Arc<FsstTable>>,
     ) -> Result<Self> {
         let decoder = match encoding {
             Encoding::PLAIN => ByteArrayDecoder::Plain(ByteArrayDecoderPlain::new(
@@ -291,6 +302,12 @@ impl ByteArrayDecoder {
             Encoding::DELTA_BYTE_ARRAY => {
                 ByteArrayDecoder::DeltaByteArray(ByteArrayDecoderDelta::new(data, validate_utf8)?)
             }
+            Encoding::FSST => ByteArrayDecoder::Fsst(ByteArrayDecoderFsst::new(
+                fsst_table(symbol_table)?,
+                data,
+                num_values.unwrap_or(num_levels),
+                validate_utf8,
+            )?),
             _ => {
                 return Err(general_err!(
                     "unsupported encoding for byte array: {}",
@@ -319,6 +336,7 @@ impl ByteArrayDecoder {
             }
             ByteArrayDecoder::DeltaLength(d) => d.read(out, len),
             ByteArrayDecoder::DeltaByteArray(d) => d.read(out, len),
+            ByteArrayDecoder::Fsst(d) => d.read(out, len),
         }
     }
 
@@ -338,6 +356,7 @@ impl ByteArrayDecoder {
             }
             ByteArrayDecoder::DeltaLength(d) => d.skip(len),
             ByteArrayDecoder::DeltaByteArray(d) => d.skip(len),
+            ByteArrayDecoder::Fsst(d) => d.skip(len),
         }
     }
 }
@@ -553,6 +572,68 @@ impl ByteArrayDecoderDeltaLength {
     }
 }
 
+/// Decoder from [`Encoding::FSST`] data to [`OffsetBuffer`]
+///
+/// Decompresses each value straight into the output values buffer.
+pub struct ByteArrayDecoderFsst {
+    page: FsstPage,
+    cursor: usize,
+    validate_utf8: bool,
+}
+
+impl ByteArrayDecoderFsst {
+    fn new(
+        table: Arc<FsstTable>,
+        data: Bytes,
+        max_values: usize,
+        validate_utf8: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            page: FsstPage::parse(table, data, max_values)?,
+            cursor: 0,
+            validate_utf8,
+        })
+    }
+
+    fn read<I: OffsetSizeTrait>(
+        &mut self,
+        output: &mut OffsetBuffer<I>,
+        len: usize,
+    ) -> Result<usize> {
+        let initial_values_length = output.values.len();
+        let to_read = len.min(self.page.len() - self.cursor);
+        let mut ends = Vec::with_capacity(to_read);
+        self.page.decompress_range(
+            self.cursor..self.cursor + to_read,
+            &mut output.values,
+            &mut ends,
+        )?;
+        output.offsets.reserve(to_read);
+        let mut start = initial_values_length;
+        for end in ends {
+            // A valid batch can still split a code point between two values.
+            if self.validate_utf8 {
+                check_utf8_value_start(&output.values[start..end])?;
+            }
+            let offset = I::from_usize(end)
+                .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
+            output.offsets.push(offset);
+            start = end;
+        }
+        self.cursor += to_read;
+        if self.validate_utf8 {
+            output.check_valid_utf8(initial_values_length)?;
+        }
+        Ok(to_read)
+    }
+
+    fn skip(&mut self, to_skip: usize) -> Result<usize> {
+        let to_skip = to_skip.min(self.page.len() - self.cursor);
+        self.cursor += to_skip;
+        Ok(to_skip)
+    }
+}
+
 /// Decoder from [`Encoding::DELTA_BYTE_ARRAY`] to [`OffsetBuffer`]
 pub struct ByteArrayDecoderDelta {
     decoder: DeltaByteArrayDecoder,
@@ -644,8 +725,32 @@ mod tests {
     use arrow_buffer::Buffer;
 
     #[test]
+    fn test_byte_array_decoder_rejects_code_point_split_between_values() {
+        // "é" is 0xC3 0xA9: the batch "a\xC3" + "\xA9b" is valid UTF-8, but
+        // neither value is.
+        let values = vec![b"a\xC3".to_vec(), b"\xA9b".to_vec()];
+        let (pages, _, symbol_table) = byte_array_all_encodings(values);
+        let mut decoder = ByteArrayColumnValueDecoder::new(&utf8_column());
+        decoder
+            .set_symbol_table(symbol_table, SymbolTableType::FSST)
+            .unwrap();
+        for (encoding, page) in pages {
+            if matches!(
+                encoding,
+                Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY
+            ) {
+                continue;
+            }
+            decoder.set_data(encoding, page, 2, Some(2)).unwrap();
+            let mut output = OffsetBuffer::<i32>::with_capacity(0);
+            let err = decoder.read(&mut output, 2).unwrap_err();
+            assert!(err.to_string().contains("non UTF-8"), "{encoding}: {err}");
+        }
+    }
+
+    #[test]
     fn test_byte_array_decoder() {
-        let (pages, encoded_dictionary) =
+        let (pages, encoded_dictionary, symbol_table) =
             byte_array_all_encodings(vec!["hello", "world", "a", "b"]);
 
         let column_desc = utf8_column();
@@ -653,6 +758,10 @@ mod tests {
 
         decoder
             .set_dict(encoded_dictionary, 4, Encoding::RLE_DICTIONARY, false)
+            .unwrap();
+
+        decoder
+            .set_symbol_table(symbol_table, SymbolTableType::FSST)
             .unwrap();
 
         for (encoding, page) in pages {
@@ -702,7 +811,7 @@ mod tests {
 
     #[test]
     fn test_byte_array_decoder_skip() {
-        let (pages, encoded_dictionary) =
+        let (pages, encoded_dictionary, symbol_table) =
             byte_array_all_encodings(vec!["hello", "world", "a", "b"]);
 
         let column_desc = utf8_column();
@@ -710,6 +819,10 @@ mod tests {
 
         decoder
             .set_dict(encoded_dictionary, 4, Encoding::RLE_DICTIONARY, false)
+            .unwrap();
+
+        decoder
+            .set_symbol_table(symbol_table, SymbolTableType::FSST)
             .unwrap();
 
         for (encoding, page) in pages {
@@ -748,13 +861,18 @@ mod tests {
 
     #[test]
     fn test_byte_array_decoder_nulls() {
-        let (pages, encoded_dictionary) = byte_array_all_encodings(Vec::<&str>::new());
+        let (pages, encoded_dictionary, symbol_table) =
+            byte_array_all_encodings(Vec::<&str>::new());
 
         let column_desc = utf8_column();
         let mut decoder = ByteArrayColumnValueDecoder::new(&column_desc);
 
         decoder
             .set_dict(encoded_dictionary, 4, Encoding::RLE_DICTIONARY, false)
+            .unwrap();
+
+        decoder
+            .set_symbol_table(symbol_table, SymbolTableType::FSST)
             .unwrap();
 
         // test nulls read
@@ -878,7 +996,7 @@ mod tests {
 
     #[test]
     fn test_delta_length_read_append_and_skip() {
-        let (pages, _) = byte_array_all_encodings(vec!["ab", "", "cde", "f"]);
+        let (pages, _, _) = byte_array_all_encodings(vec!["ab", "", "cde", "f"]);
         let (_, page) = pages
             .into_iter()
             .find(|(encoding, _)| *encoding == Encoding::DELTA_LENGTH_BYTE_ARRAY)
@@ -904,7 +1022,7 @@ mod tests {
     #[test]
     #[ignore = "allocates about 2 GiB; run --ignored --test-threads=1"]
     fn test_delta_length_offset_overflow_preserves_state() {
-        let (pages, _) = byte_array_all_encodings(vec!["", "a"]);
+        let (pages, _, _) = byte_array_all_encodings(vec!["", "a"]);
         let (_, page) = pages
             .into_iter()
             .find(|(encoding, _)| *encoding == Encoding::DELTA_LENGTH_BYTE_ARRAY)

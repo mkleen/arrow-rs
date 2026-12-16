@@ -804,6 +804,18 @@ enum PageType {
   INDEX_PAGE = 1;
   DICTIONARY_PAGE = 2;
   DATA_PAGE_V2 = 3;
+  SYMBOL_TABLE_PAGE = 4;
+}
+);
+
+// ----------------------------------------------------------------------
+// Mirrors thrift enum `SymbolTableType`
+
+thrift_enum!(
+/// Code width of an FSST symbol table page.
+enum SymbolTableType {
+  FSST = 0;
+  FSST_16 = 1;
 }
 );
 

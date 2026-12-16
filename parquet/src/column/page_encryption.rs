@@ -86,7 +86,9 @@ impl PageEncryptor {
             PageType::DATA_PAGE => ModuleType::DataPageHeader,
             PageType::DATA_PAGE_V2 => ModuleType::DataPageHeader,
             PageType::DICTIONARY_PAGE => ModuleType::DictionaryPageHeader,
-            PageType::INDEX_PAGE => {
+            // Parquet modular encryption defines no module type for FSST
+            // symbol table pages.
+            PageType::INDEX_PAGE | PageType::SYMBOL_TABLE_PAGE => {
                 return Err(general_err!(
                     "Unsupported page type for page header encryption: {:?}",
                     page_header.r#type

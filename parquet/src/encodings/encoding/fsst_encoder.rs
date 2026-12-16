@@ -21,26 +21,18 @@ use bytes::Bytes;
 
 use crate::basic::{Encoding, Type};
 use crate::data_type::private::ParquetValueType;
-use crate::data_type::{ByteArray, DataType, Int32Type};
-use crate::encodings::encoding::{DeltaBitPackEncoder, Encoder};
-use crate::encodings::fsst::{FSST_OFFSET_ENCODING_DELTA, SymbolTable};
+use crate::data_type::{ByteArray, DataType};
+use crate::encodings::encoding::Encoder;
+use crate::encodings::fsst::FsstChunkEncoder;
 use crate::errors::{ParquetError, Result};
 
 /// Encoder for the [`FSST`](Encoding::FSST) encoding.
 ///
 /// Values are buffered until [`flush_buffer`](Encoder::flush_buffer), at which
-/// point a [`SymbolTable`] is trained over them and each value is compressed.
+/// point a symbol table is trained over them and each value is compressed.
 ///
-/// The flushed page body follows the FSST spec proposal:
-/// 1. the symbol-table body (spec §3.3). The spec places this in a dedicated
-///    `SYMBOL_TABLE_PAGE` shared by all data pages of a column chunk; until
-///    that page type is plumbed through, it is emitted at the front of each
-///    data page as a self-describing interim stand-in;
-/// 2. the FSST header (spec §4.4): `offset_encoding` (`u8`), `num_values`
-///    (`i32` LE), `offset_array_length` (`i32` LE);
-/// 3. the offset array (spec §4.5): cumulative end offsets into the data
-///    section, Delta-Binary-Packed; and
-/// 4. the data section: concatenated compressed values.
+/// The symbol table is trained on the first page and shared by the column
+/// chunk's later pages; see [`FsstChunkEncoder`].
 ///
 /// Only [`Type::BYTE_ARRAY`] is supported.
 pub struct FsstEncoder<T: DataType> {
@@ -48,6 +40,7 @@ pub struct FsstEncoder<T: DataType> {
     values: Vec<ByteArray>,
     /// Running total of buffered raw bytes, for O(1) size estimates.
     buffered_bytes: usize,
+    chunk: FsstChunkEncoder,
     _phantom: PhantomData<T>,
 }
 
@@ -63,6 +56,7 @@ impl<T: DataType> FsstEncoder<T> {
         Self {
             values: Vec::new(),
             buffered_bytes: 0,
+            chunk: FsstChunkEncoder::default(),
             _phantom: PhantomData,
         }
     }
@@ -85,9 +79,10 @@ impl<T: DataType> Encoder<T> for FsstEncoder<T> {
         Ok(())
     }
 
-    #[cold]
+    /// FSST, or PLAIN once the column chunk has fallen back to it because
+    /// FSST did not shrink its first page with string bytes.
     fn encoding(&self) -> Encoding {
-        Encoding::FSST
+        self.chunk.encoding()
     }
 
     fn estimated_data_encoded_size(&self) -> usize {
@@ -106,60 +101,18 @@ impl<T: DataType> Encoder<T> for FsstEncoder<T> {
         if T::get_physical_type() != Type::BYTE_ARRAY {
             return Err(general_err!("FsstEncoder only supports ByteArrayType"));
         }
-        // The FSST header stores num_values as an i32 (spec §4.4).
-        if self.values.len() > i32::MAX as usize {
-            return Err(general_err!(
-                "FSST can encode at most i32::MAX values, got {}",
-                self.values.len()
-            ));
-        }
-
-        let table = SymbolTable::train(self.values.iter().map(|v| v.data()));
-
-        // Compress each value, concatenating the data section and collecting
-        // the cumulative end offset of each value (spec §4.5).
-        let mut data_section = Vec::with_capacity(self.buffered_bytes);
-        let mut end_offsets: Vec<i32> = Vec::with_capacity(self.values.len());
-        let mut compressed = Vec::new();
-        for value in &self.values {
-            compressed.clear();
-            table.compress(value.data(), &mut compressed);
-            data_section.extend_from_slice(&compressed);
-            // The data section is bounded to i32::MAX bytes (spec §4.6), so
-            // every end offset fits in an i32.
-            let end: i32 = data_section
-                .len()
-                .try_into()
-                .map_err(|_| general_err!("FSST: data section exceeds i32::MAX bytes"))?;
-            end_offsets.push(end);
-        }
-
-        // Offset array, Delta-Binary-Packed.
-        let mut offset_encoder = DeltaBitPackEncoder::<Int32Type>::new();
-        offset_encoder.put(&end_offsets)?;
-        let offset_bytes = offset_encoder.flush_buffer()?;
-        let offset_array_length: i32 = offset_bytes
-            .len()
-            .try_into()
-            .map_err(|_| general_err!("FSST: offset array exceeds i32::MAX bytes"))?;
-
-        // Symbol-table body (interim in-page placement, see type-level docs).
-        let mut symbol_bytes = Vec::with_capacity(table.serialized_size());
-        table.serialize(&mut symbol_bytes);
-
-        let mut out = Vec::with_capacity(
-            symbol_bytes.len() + 9 + offset_bytes.len() + data_section.len(),
-        );
-        out.extend_from_slice(&symbol_bytes);
-        // FSST header (spec §4.4).
-        out.push(FSST_OFFSET_ENCODING_DELTA);
-        out.extend_from_slice(&(self.values.len() as i32).to_le_bytes());
-        out.extend_from_slice(&offset_array_length.to_le_bytes());
-        out.extend_from_slice(&offset_bytes);
-        out.extend_from_slice(&data_section);
-
+        let values: Vec<&[u8]> = self.values.iter().map(|v| v.data()).collect();
+        let (out, _) = self.chunk.encode_page(&values)?;
         self.values.clear();
         self.buffered_bytes = 0;
         Ok(out.into())
+    }
+
+    fn flush_symbol_table_page(&mut self, chunk_end: bool) -> Option<Bytes> {
+        self.chunk.take_symbol_table_page(chunk_end)
+    }
+
+    fn awaits_symbol_table(&self) -> bool {
+        self.chunk.awaits_symbol_table()
     }
 }

@@ -2,12 +2,15 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 
-use crate::basic::{Encoding, EncodingMask, Type};
+use crate::basic::{Encoding, EncodingMask, SymbolTableType, Type};
 use crate::data_type::DataType;
 use crate::encodings::{
-    decoding::{Decoder, DictDecoder, PlainDecoder, get_decoder},
+    decoding::{Decoder, DictDecoder, PlainDecoder, fsst_decoder::FsstDecoder, get_decoder},
+    fsst::FsstTable,
     rle::RleDecoder,
 };
 use crate::errors::{ParquetError, Result};
@@ -88,6 +91,14 @@ pub trait ColumnValueDecoder {
         encoding: Encoding,
         is_sorted: bool,
     ) -> Result<()>;
+
+    /// Set the FSST symbol table used by the column chunk's
+    /// [`Encoding::FSST`] data pages
+    fn set_symbol_table(&mut self, _buf: Bytes, _table_type: SymbolTableType) -> Result<()> {
+        Err(nyi_err!(
+            "FSST symbol table pages are not supported by this decoder"
+        ))
+    }
 
     /// Set the current data page
     ///
@@ -348,6 +359,19 @@ impl<T: DataType> ColumnValueDecoder for ColumnValueDecoderImpl<T> {
                 encoding
             ))
         }
+    }
+
+    fn set_symbol_table(&mut self, buf: Bytes, table_type: SymbolTableType) -> Result<()> {
+        if T::get_physical_type() != Type::BYTE_ARRAY {
+            return Err(general_err!(
+                "FSST symbol table page in a non-BYTE_ARRAY column"
+            ));
+        }
+        let table = Arc::new(FsstTable::parse(&buf, table_type)?);
+        self.decoders[Encoding::FSST as usize] =
+            Some(Box::new(FsstDecoder::<T>::with_table(table)));
+        self.decoder_mask.insert(Encoding::FSST);
+        Ok(())
     }
 
     fn set_data(

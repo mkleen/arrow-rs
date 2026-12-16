@@ -7,11 +7,12 @@ use crate::arrow::buffer::view_buffer::ViewBuffer;
 use crate::arrow::decoder::{DeltaByteArrayDecoder, DictIndexDecoder};
 use crate::arrow::record_reader::GenericRecordReader;
 use crate::arrow::schema::parquet_to_arrow_field;
-use crate::basic::{ConvertedType, Encoding};
+use crate::basic::{ConvertedType, Encoding, SymbolTableType};
 use crate::column::page::PageIterator;
 use crate::column::reader::decoder::ColumnValueDecoder;
 use crate::data_type::Int32Type;
 use crate::encodings::decoding::{Decoder, DeltaBitPackDecoder};
+use crate::encodings::fsst::{FsstPage, FsstTable, fsst_table};
 use crate::errors::{ParquetError, Result};
 use crate::schema::types::ColumnDescPtr;
 use crate::util::utf8::{check_utf8_value_start, check_valid_utf8};
@@ -21,6 +22,7 @@ use arrow_data::ByteView;
 use arrow_schema::DataType as ArrowType;
 use bytes::Bytes;
 use std::any::Any;
+use std::sync::Arc;
 
 /// Returns an [`ArrayReader`] that decodes the provided byte array column to view types.
 ///
@@ -134,6 +136,7 @@ impl ArrayReader for ByteViewArrayReader {
 /// A [`ColumnValueDecoder`] for variable length byte arrays
 struct ByteViewArrayColumnValueDecoder {
     dict: Option<ViewBuffer>,
+    symbol_table: Option<Arc<FsstTable>>,
     decoder: Option<ByteViewArrayDecoder>,
     validate_utf8: bool,
 }
@@ -145,6 +148,7 @@ impl ColumnValueDecoder for ByteViewArrayColumnValueDecoder {
         let validate_utf8 = desc.converted_type() == ConvertedType::UTF8;
         Self {
             dict: None,
+            symbol_table: None,
             decoder: None,
             validate_utf8,
         }
@@ -180,6 +184,11 @@ impl ColumnValueDecoder for ByteViewArrayColumnValueDecoder {
         Ok(())
     }
 
+    fn set_symbol_table(&mut self, buf: Bytes, table_type: SymbolTableType) -> Result<()> {
+        self.symbol_table = Some(Arc::new(FsstTable::parse(&buf, table_type)?));
+        Ok(())
+    }
+
     fn set_data(
         &mut self,
         encoding: Encoding,
@@ -193,6 +202,7 @@ impl ColumnValueDecoder for ByteViewArrayColumnValueDecoder {
             num_levels,
             num_values,
             self.validate_utf8,
+            self.symbol_table.as_ref(),
         )?);
         Ok(())
     }
@@ -222,6 +232,7 @@ pub enum ByteViewArrayDecoder {
     Dictionary(ByteViewArrayDecoderDictionary),
     DeltaLength(ByteViewArrayDecoderDeltaLength),
     DeltaByteArray(ByteViewArrayDecoderDelta),
+    Fsst(ByteViewArrayDecoderFsst),
 }
 
 impl ByteViewArrayDecoder {
@@ -231,6 +242,7 @@ impl ByteViewArrayDecoder {
         num_levels: usize,
         num_values: Option<usize>,
         validate_utf8: bool,
+        symbol_table: Option<&Arc<FsstTable>>,
     ) -> Result<Self> {
         let decoder = match encoding {
             Encoding::PLAIN => ByteViewArrayDecoder::Plain(ByteViewArrayDecoderPlain::new(
@@ -250,6 +262,12 @@ impl ByteViewArrayDecoder {
             Encoding::DELTA_BYTE_ARRAY => ByteViewArrayDecoder::DeltaByteArray(
                 ByteViewArrayDecoderDelta::new(data, validate_utf8)?,
             ),
+            Encoding::FSST => ByteViewArrayDecoder::Fsst(ByteViewArrayDecoderFsst::new(
+                fsst_table(symbol_table)?,
+                data,
+                num_values.unwrap_or(num_levels),
+                validate_utf8,
+            )?),
             _ => {
                 return Err(general_err!(
                     "unsupported encoding for byte array: {}",
@@ -277,6 +295,7 @@ impl ByteViewArrayDecoder {
             }
             ByteViewArrayDecoder::DeltaLength(d) => d.read(out, len),
             ByteViewArrayDecoder::DeltaByteArray(d) => d.read(out, len),
+            ByteViewArrayDecoder::Fsst(d) => d.read(out, len),
         }
     }
 
@@ -291,6 +310,7 @@ impl ByteViewArrayDecoder {
             }
             ByteViewArrayDecoder::DeltaLength(d) => d.skip(len),
             ByteViewArrayDecoder::DeltaByteArray(d) => d.skip(len),
+            ByteViewArrayDecoder::Fsst(d) => d.skip(len),
         }
     }
 }
@@ -665,6 +685,69 @@ impl ByteViewArrayDecoderDeltaLength {
     }
 }
 
+/// Decoder from [`Encoding::FSST`] data to [`ViewBuffer`]
+///
+/// Each `read` decompresses its values into one new block.
+pub struct ByteViewArrayDecoderFsst {
+    page: FsstPage,
+    cursor: usize,
+    validate_utf8: bool,
+}
+
+impl ByteViewArrayDecoderFsst {
+    fn new(
+        table: Arc<FsstTable>,
+        data: Bytes,
+        max_values: usize,
+        validate_utf8: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            page: FsstPage::parse(table, data, max_values)?,
+            cursor: 0,
+            validate_utf8,
+        })
+    }
+
+    fn read(&mut self, output: &mut ViewBuffer, len: usize) -> Result<usize> {
+        let to_read = len.min(self.page.len() - self.cursor);
+        let mut block = Vec::new();
+        let mut ends = Vec::with_capacity(to_read);
+        self.page
+            .decompress_range(self.cursor..self.cursor + to_read, &mut block, &mut ends)?;
+        if u32::try_from(block.len()).is_err() {
+            return Err(general_err!("FSST: decoded batch exceeds u32::MAX bytes"));
+        }
+        if self.validate_utf8 {
+            // A valid block can still split a code point between two values.
+            let mut start = 0;
+            for &end in &ends {
+                check_utf8_value_start(&block[start..end])?;
+                start = end;
+            }
+            check_valid_utf8(&block)?;
+        }
+
+        output.views.reserve(to_read);
+        let block = Buffer::from_vec(block);
+        let block_id = output.append_block(block.clone());
+        let mut start = 0;
+        output.views.extend(ends.iter().map(|&end| {
+            let view = make_view(&block[start..end], block_id, start as u32);
+            start = end;
+            view
+        }));
+
+        self.cursor += to_read;
+        Ok(to_read)
+    }
+
+    fn skip(&mut self, to_skip: usize) -> Result<usize> {
+        let to_skip = to_skip.min(self.page.len() - self.cursor);
+        self.cursor += to_skip;
+        Ok(to_skip)
+    }
+}
+
 /// Decoder from [`Encoding::DELTA_BYTE_ARRAY`] to [`ViewBuffer`]
 pub struct ByteViewArrayDecoderDelta {
     decoder: DeltaByteArrayDecoder,
@@ -786,7 +869,7 @@ mod tests {
 
     #[test]
     fn test_byte_array_string_view_decoder() {
-        let (pages, encoded_dictionary) =
+        let (pages, encoded_dictionary, symbol_table) =
             byte_array_all_encodings(vec!["hello", "world", "large payload over 12 bytes", "b"]);
 
         let column_desc = utf8_column();
@@ -794,6 +877,10 @@ mod tests {
 
         decoder
             .set_dict(encoded_dictionary, 4, Encoding::RLE_DICTIONARY, false)
+            .unwrap();
+
+        decoder
+            .set_symbol_table(symbol_table, SymbolTableType::FSST)
             .unwrap();
 
         for (encoding, page) in pages {
@@ -831,6 +918,27 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn test_fsst_view_decoder_rejects_code_point_split_between_values() {
+        // "é" is 0xC3 0xA9: the batch "a\xC3" + "\xA9b" is valid UTF-8, but
+        // neither value is.
+        let values = vec![b"a\xC3".to_vec(), b"\xA9b".to_vec()];
+        let (pages, _, symbol_table) = byte_array_all_encodings(values);
+        let (_, page) = pages
+            .into_iter()
+            .find(|(encoding, _)| *encoding == Encoding::FSST)
+            .unwrap();
+
+        let mut decoder = ByteViewArrayColumnValueDecoder::new(&utf8_column());
+        decoder
+            .set_symbol_table(symbol_table, SymbolTableType::FSST)
+            .unwrap();
+        decoder.set_data(Encoding::FSST, page, 2, Some(2)).unwrap();
+        let mut output = ViewBuffer::with_capacity(0);
+        let err = decoder.read(&mut output, 2).unwrap_err();
+        assert!(err.to_string().contains("non UTF-8"), "{err}");
     }
 
     #[test]

@@ -23,7 +23,7 @@ use crate::file::{
 use crate::{
     basic::{
         ColumnOrder, CompressionCodec, ConvertedType, Encoding, EncodingMask, LogicalType,
-        PageType, Repetition, Type,
+        PageType, Repetition, SymbolTableType, Type,
     },
     data_type::{ByteArray, FixedLenByteArray, Int96},
     errors::{ParquetError, Result},
@@ -464,6 +464,8 @@ fn read_column_metadata(
     //   15: optional i32 bloom_filter_length;
     //   16: optional SizeStatistics size_statistics;
     //   17: optional GeospatialStatistics geospatial_statistics;
+    //   18: optional i64 symbol_table_page_offset;
+    //   19: optional i32 symbol_table_page_length;
     // }
     let column_descr = &column.column_descr;
 
@@ -543,6 +545,12 @@ fn read_column_metadata(
             17 => {
                 let val = GeospatialStatistics::read_thrift(&mut *prot)?;
                 column.geo_statistics = Some(Box::new(convert_geo_stats(val)));
+            }
+            18 => {
+                column.symbol_table_page_offset = Some(i64::read_thrift(&mut *prot)?);
+            }
+            19 => {
+                column.symbol_table_page_length = Some(i32::read_thrift(&mut *prot)?);
             }
             _ => {
                 prot.skip(field_ident.field_type)?;
@@ -991,6 +999,16 @@ pub(crate) struct DictionaryPageHeader {
 );
 
 thrift_struct!(
+pub(crate) struct SymbolTablePageHeader {
+  /// Code width of the symbol table
+  1: required SymbolTableType r#type
+
+  /// Whether the page body is compressed with the column chunk's codec
+  2: required bool is_compressed
+}
+);
+
+thrift_struct!(
 /// Statistics for the page header.
 ///
 /// This is a duplicate of the [`Statistics`] struct above. Because the page reader uses
@@ -1208,6 +1226,7 @@ pub(crate) struct PageHeader {
   6: optional IndexPageHeader index_page_header;
   7: optional DictionaryPageHeader dictionary_page_header;
   8: optional DataPageHeaderV2 data_page_header_v2;
+  9: optional SymbolTablePageHeader symbol_table_page_header;
 }
 );
 
@@ -1227,6 +1246,7 @@ impl PageHeader {
         let mut index_page_header: Option<IndexPageHeader> = None;
         let mut dictionary_page_header: Option<DictionaryPageHeader> = None;
         let mut data_page_header_v2: Option<DataPageHeaderV2> = None;
+        let mut symbol_table_page_header: Option<SymbolTablePageHeader> = None;
         let mut last_field_id = 0i16;
         loop {
             let field_ident = prot.read_field_begin(last_field_id)?;
@@ -1266,6 +1286,10 @@ impl PageHeader {
                     let val = DataPageHeaderV2::read_thrift_without_stats(&mut *prot)?;
                     data_page_header_v2 = Some(val);
                 }
+                9 => {
+                    let val = SymbolTablePageHeader::read_thrift(&mut *prot)?;
+                    symbol_table_page_header = Some(val);
+                }
                 _ => {
                     prot.skip(field_ident.field_type)?;
                 }
@@ -1294,6 +1318,7 @@ impl PageHeader {
             index_page_header,
             dictionary_page_header,
             data_page_header_v2,
+            symbol_table_page_header,
         })
     }
 }
@@ -1333,6 +1358,8 @@ fn should_write_column_stats(_column_chunk: &ColumnChunkMetaData) -> bool {
 //   15: optional i32 bloom_filter_length;
 //   16: optional SizeStatistics size_statistics;
 //   17: optional GeospatialStatistics geospatial_statistics;
+//   18: optional i64 symbol_table_page_offset;
+//   19: optional i32 symbol_table_page_length;
 // }
 pub(super) fn serialize_column_meta_data<W: Write>(
     column_chunk: &ColumnChunkMetaData,
@@ -1412,8 +1439,14 @@ pub(super) fn serialize_column_meta_data<W: Write>(
         }
 
         if let Some(geo_stats) = column_chunk.geo_statistics() {
-            geo_stats.write_thrift_field(w, 17, last_field_id)?;
+            last_field_id = geo_stats.write_thrift_field(w, 17, last_field_id)?;
         }
+    }
+    if let Some(offset) = column_chunk.symbol_table_page_offset {
+        last_field_id = offset.write_thrift_field(w, 18, last_field_id)?;
+    }
+    if let Some(length) = column_chunk.symbol_table_page_length {
+        length.write_thrift_field(w, 19, last_field_id)?;
     }
 
     w.write_struct_end()
@@ -1992,6 +2025,7 @@ pub(crate) mod tests {
                 is_sorted: Some(false),
             }),
             data_page_header_v2: None,
+            symbol_table_page_header: None,
         };
 
         let mut buf = thrift_bytes(&page_header);

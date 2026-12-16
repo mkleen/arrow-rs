@@ -433,7 +433,10 @@ pub(crate) fn decode_page(
                 header_v2.is_compressed.unwrap_or(true),
             )
         }
-        None => (0, true),
+        None => match page_header.symbol_table_page_header {
+            Some(ref header) => (0, header.is_compressed),
+            None => (0, true),
+        },
     };
 
     let buffer = match decompressor {
@@ -508,6 +511,16 @@ pub(crate) fn decode_page(
                 statistics: statistics::from_thrift_page_stats(physical_type, header.statistics)?,
             }
         }
+        PageType::SYMBOL_TABLE_PAGE => {
+            let header = page_header.symbol_table_page_header.ok_or_else(|| {
+                ParquetError::General("Missing symbol table page header".to_string())
+            })?;
+            Page::SymbolTablePage {
+                buf: buffer,
+                table_type: header.r#type,
+                is_compressed: header.is_compressed,
+            }
+        }
         PageType::INDEX_PAGE => {
             // For unknown page type (e.g., INDEX_PAGE), skip and read next.
             return Err(general_err!(
@@ -518,6 +531,46 @@ pub(crate) fn decode_page(
     };
 
     Ok(result)
+}
+
+/// Splits the bytes before the first data page into two locations when the
+/// metadata places a dictionary page or a symbol table page inside them, after
+/// the region's first page.
+fn split_leading_pages(
+    meta: &ColumnChunkMetaData,
+    region: PageLocation,
+) -> (Option<PageLocation>, Option<PageLocation>) {
+    let end = region.offset + i64::from(region.compressed_page_size);
+    let split = [
+        meta.dictionary_page_offset(),
+        meta.symbol_table_page_offset(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|offset| (region.offset + 1..end).contains(offset));
+    match split {
+        Some(split) => (
+            Some(PageLocation {
+                compressed_page_size: (split - region.offset) as i32,
+                ..region
+            }),
+            Some(PageLocation {
+                offset: split,
+                compressed_page_size: (end - split) as i32,
+                first_row_index: 0,
+            }),
+        ),
+        None => (Some(region), None),
+    }
+}
+
+/// Whether a page of this type precedes the data pages and is read for them:
+/// a dictionary page or an FSST symbol table page.
+fn is_auxiliary_page(page_type: PageType) -> bool {
+    matches!(
+        page_type,
+        PageType::DICTIONARY_PAGE | PageType::SYMBOL_TABLE_PAGE
+    )
 }
 
 /// Location of a dictionary page skipped without decoding.
@@ -575,8 +628,13 @@ enum SerializedPageReaderState {
     Pages {
         /// Remaining page locations
         page_locations: VecDeque<PageLocation>,
-        /// Remaining dictionary location if any
+        /// Remaining dictionary location if any. Also holds the FSST symbol
+        /// table page, which may be the first page or follow the dictionary
+        /// page.
         dictionary_page: Option<PageLocation>,
+        /// The page that follows `dictionary_page` when the chunk has both a
+        /// dictionary page and a symbol table page
+        next_leading_page: Option<PageLocation>,
         /// The total number of rows in this column chunk
         total_rows: usize,
         /// The index of the data page within this column chunk
@@ -600,7 +658,9 @@ pub struct SerializedPageReader<R: ChunkReader> {
 
     /// A dictionary page skipped past without decoding. See
     /// [`DeferredDictionaryPage`] for the state diagram.
-    deferred_dictionary: Option<DeferredDictionaryPage>,
+    /// Holds a dictionary page and an FSST symbol table page when a chunk
+    /// has both.
+    deferred_dictionary: Vec<DeferredDictionaryPage>,
 
     /// The compression codec for this column chunk. Only set for non-PLAIN codec.
     decompressor: Option<Box<dyn Codec>>,
@@ -688,9 +748,15 @@ impl<R: ChunkReader> SerializedPageReader<R> {
                     _ => None,
                 };
 
+                let (dictionary_page, next_leading_page) = match dictionary_page {
+                    Some(region) => split_leading_pages(meta, region),
+                    None => (None, None),
+                };
+
                 SerializedPageReaderState::Pages {
                     page_locations: locations.into(),
                     dictionary_page,
+                    next_leading_page,
                     total_rows,
                     page_index: 0,
                 }
@@ -709,7 +775,7 @@ impl<R: ChunkReader> SerializedPageReader<R> {
         }
         Ok(Self {
             reader,
-            deferred_dictionary: None,
+            deferred_dictionary: Vec::new(),
             decompressor,
             state,
             physical_type: meta.column_type(),
@@ -1018,7 +1084,7 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                     )?;
                     if page.is_data_page() {
                         *page_index += 1;
-                    } else if page.is_dictionary_page() {
+                    } else if is_auxiliary_page(page.page_type()) {
                         *require_dictionary = false;
                     }
                     page
@@ -1026,11 +1092,15 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                 SerializedPageReaderState::Pages {
                     page_locations,
                     dictionary_page,
+                    next_leading_page,
                     page_index,
                     ..
                 } => {
                     let (front, is_dictionary_page) = match dictionary_page.take() {
-                        Some(front) => (front, true),
+                        Some(front) => {
+                            *dictionary_page = next_leading_page.take();
+                            (front, true)
+                        }
                         None => match page_locations.pop_front() {
                             Some(front) => (front, false),
                             None => return Ok(None),
@@ -1114,7 +1184,7 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                 page_locations,
                 dictionary_page,
                 total_rows,
-                page_index: _,
+                ..
             } => {
                 if dictionary_page.is_some() {
                     Ok(Some(PageMetadata {
@@ -1161,7 +1231,7 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                     // The next page header has already been peeked, so the
                     // offset already points at the page body.
                     let body_len = buffered_header.compressed_page_size as u64;
-                    if buffered_header.r#type == PageType::DICTIONARY_PAGE {
+                    if is_auxiliary_page(buffered_header.r#type) {
                         deferred = Some(DeferredDictionaryPage::Header {
                             data_start: *offset,
                             header: buffered_header,
@@ -1184,7 +1254,7 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                         *remaining_bytes,
                     )?;
                     let data_page_size = header.compressed_page_size as u64;
-                    let is_dict = header.r#type == PageType::DICTIONARY_PAGE;
+                    let is_dict = is_auxiliary_page(header.r#type);
                     if is_dict {
                         deferred = Some(DeferredDictionaryPage::Header {
                             data_start: *offset + header_len as u64,
@@ -1204,12 +1274,15 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
             SerializedPageReaderState::Pages {
                 page_locations,
                 dictionary_page,
+                next_leading_page,
                 page_index,
                 ..
             } => {
                 if dictionary_page.is_some() {
                     // Consume the dictionary page, keeping its location.
-                    dictionary_page.take().map(DeferredDictionaryPage::Location)
+                    let deferred = dictionary_page.take().map(DeferredDictionaryPage::Location);
+                    *dictionary_page = next_leading_page.take();
+                    deferred
                 } else {
                     // If no dictionary page exists, simply pop the data page from page_locations
                     if page_locations.pop_front().is_some() {
@@ -1219,9 +1292,7 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                 }
             }
         };
-        if deferred.is_some() {
-            self.deferred_dictionary = deferred;
-        }
+        self.deferred_dictionary.extend(deferred);
         Ok(())
     }
 
@@ -1239,7 +1310,7 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
     }
 
     fn take_deferred_dictionary(&mut self) -> Result<Option<Page>> {
-        let Some(deferred) = self.deferred_dictionary.take() else {
+        let Some(deferred) = self.deferred_dictionary.pop() else {
             return Ok(None);
         };
         let page = match deferred {
@@ -1287,6 +1358,40 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn leading_region_split_only_at_metadata_offsets() {
+        let file = get_test_file("alltypes_tiny_pages.parquet");
+        let metadata = crate::file::metadata::ParquetMetaDataReader::new()
+            .parse_and_finish(&file)
+            .unwrap();
+        let column = metadata.row_group(0).column(0).clone();
+        let region = PageLocation {
+            offset: 100,
+            compressed_page_size: 50,
+            first_row_index: 0,
+        };
+        let with = |dict: Option<i64>, table: Option<i64>| {
+            let meta = column
+                .clone()
+                .into_builder()
+                .set_dictionary_page_offset(dict)
+                .set_symbol_table_page_offset(table)
+                .build()
+                .unwrap();
+            split_leading_pages(&meta, region.clone())
+        };
+
+        // Padding or an index page after the dictionary page stays part of the
+        // dictionary page's region instead of being read as another page.
+        assert_eq!(with(Some(100), None), (Some(region.clone()), None));
+        assert_eq!(with(None, Some(100)), (Some(region.clone()), None));
+
+        let (first, second) = with(Some(100), Some(130));
+        assert_eq!(first.unwrap().compressed_page_size, 30);
+        let second = second.unwrap();
+        assert_eq!((second.offset, second.compressed_page_size), (130, 20));
+    }
+
     use std::cell::RefCell;
     use std::collections::HashSet;
     use std::rc::Rc;
@@ -1331,6 +1436,7 @@ mod tests {
                 is_compressed: None,
                 statistics: None,
             }),
+            symbol_table_page_header: None,
         };
 
         let buffer = Bytes::new();
@@ -1352,6 +1458,7 @@ mod tests {
             dictionary_page_header: None,
             crc: None,
             data_page_header_v2: None,
+            symbol_table_page_header: None,
         };
         let buffer = Bytes::new();
         let err = decode_page(page_header.clone(), buffer.clone(), Type::INT32, None).unwrap_err();
@@ -1558,7 +1665,7 @@ mod tests {
                     assert!(statistics.is_none());
                     true
                 }
-                Page::DataPageV2 { .. } => false,
+                Page::DataPageV2 { .. } | Page::SymbolTablePage { .. } => false,
             };
             assert!(is_expected_page);
             page_count += 1;
@@ -1653,7 +1760,7 @@ mod tests {
                     assert!(statistics.is_none()); // page stats are no longer read
                     true
                 }
-                Page::DataPage { .. } => false,
+                Page::DataPage { .. } | Page::SymbolTablePage { .. } => false,
             };
             assert!(is_expected_page);
             page_count += 1;
@@ -1753,7 +1860,7 @@ mod tests {
                     assert!(statistics.is_none()); // page stats are no longer read
                     true
                 }
-                Page::DataPage { .. } => false,
+                Page::DataPage { .. } | Page::SymbolTablePage { .. } => false,
             };
             assert!(is_expected_page);
             page_count += 1;

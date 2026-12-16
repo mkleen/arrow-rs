@@ -719,6 +719,13 @@ struct ArrowColumnChunkData {
     /// so the data pages can be shifted past it when offsets are rewritten to a
     /// dictionary-first layout at splice.
     dictionary_len: usize,
+    /// Handles to the FSST symbol table page's blobs, emitted after the
+    /// dictionary page and before the data pages at splice. It reaches the
+    /// writer just before the first FSST data page, which may follow
+    /// dictionary-encoded data pages.
+    symbol_table_keys: Vec<PageKey>,
+    /// Serialized length of the symbol table page (0 if there is none).
+    symbol_table_len: usize,
 }
 
 impl ArrowColumnChunkData {
@@ -729,6 +736,8 @@ impl ArrowColumnChunkData {
             keys: Vec::new(),
             dictionary_keys: Vec::new(),
             dictionary_len: 0,
+            symbol_table_keys: Vec::new(),
+            symbol_table_len: 0,
         }
     }
 
@@ -747,6 +756,15 @@ impl ArrowColumnChunkData {
         self.dictionary_len += value.len();
         let key = self.store.put(value)?;
         self.dictionary_keys.push(key);
+        Ok(())
+    }
+
+    /// Store a symbol-table-page blob (header or data), emitted after the
+    /// dictionary page at splice.
+    fn push_symbol_table(&mut self, value: Bytes) -> Result<()> {
+        self.symbol_table_len += value.len();
+        let key = self.store.put(value)?;
+        self.symbol_table_keys.push(key);
         Ok(())
     }
 
@@ -776,11 +794,14 @@ impl StreamingColumnChunkPages {
     fn new(data: ArrowColumnChunkData) -> Self {
         // The dictionary page must be emitted first, ahead of the data pages,
         // even though it was the last page produced.
-        let keys = if data.dictionary_keys.is_empty() {
+        let keys = if data.dictionary_keys.is_empty() && data.symbol_table_keys.is_empty() {
             data.keys
         } else {
-            let mut keys = Vec::with_capacity(data.dictionary_keys.len() + data.keys.len());
+            let mut keys = Vec::with_capacity(
+                data.dictionary_keys.len() + data.symbol_table_keys.len() + data.keys.len(),
+            );
             keys.extend(data.dictionary_keys);
+            keys.extend(data.symbol_table_keys);
             keys.extend(data.keys);
             keys
         };
@@ -891,6 +912,9 @@ impl PageWriter for ArrowPageWriter {
             // splice — see `ArrowColumnChunkData::dictionary_keys`.
             buf.push_dictionary(header)?;
             buf.push_dictionary(data)?;
+        } else if spec.page_type == PageType::SYMBOL_TABLE_PAGE {
+            buf.push_symbol_table(header)?;
+            buf.push_symbol_table(data)?;
         } else {
             buf.push(header)?;
             buf.push(data)?;
@@ -978,7 +1002,8 @@ impl ArrowColumnChunk {
         // The dictionary page is produced *after* the data pages on this path (so
         // they can stream straight through) but must be written *first*, so move
         // it ahead of the data pages in the recorded offsets before the splice.
-        let close = close.update_dictionary_location(data.dictionary_len)?;
+        let close =
+            close.update_leading_page_locations(data.dictionary_len, data.symbol_table_len)?;
 
         let pages = StreamingColumnChunkPages::new(data);
         writer.append_column_from_pages(pages, close)
@@ -4605,6 +4630,7 @@ mod tests {
         let encodings = vec![
             Encoding::DELTA_BYTE_ARRAY,
             Encoding::DELTA_LENGTH_BYTE_ARRAY,
+            Encoding::FSST,
         ];
         let data_type = values.data_type().clone();
         let schema = Arc::new(Schema::new(vec![Field::new("col", data_type, false)]));
@@ -4635,6 +4661,346 @@ mod tests {
                         "failed for encoder: {encoding:?} and row_group_size: {row_group_size:?}"
                     );
                 });
+            }
+        }
+    }
+
+    #[test]
+    fn fsst_dictionary_fallback_in_column_writer() {
+        use crate::arrow::arrow_reader::{ArrowReaderOptions, RowSelection, RowSelector};
+        use crate::data_type::{ByteArray, ByteArrayType};
+        use crate::file::metadata::PageIndexPolicy;
+        use crate::file::writer::SerializedFileWriter;
+        use crate::schema::parser::parse_message_type;
+
+        let values: Vec<String> = (0..3000)
+            .map(|i| format!("https://example.com/item/{i}"))
+            .collect();
+        let schema =
+            Arc::new(parse_message_type("message m { required binary c (UTF8); }").unwrap());
+        // The dictionary page fills within the first few pages, after which the
+        // writer falls back to FSST.
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_dictionary_page_size_limit(1024)
+                .set_encoding(Encoding::FSST)
+                .set_data_page_row_count_limit(300)
+                .build(),
+        );
+        let mut buf = Vec::new();
+        let mut writer = SerializedFileWriter::new(&mut buf, schema, props).unwrap();
+        let mut row_group = writer.next_row_group().unwrap();
+        let mut column = row_group.next_column().unwrap().unwrap();
+        let data: Vec<ByteArray> = values.iter().map(|v| ByteArray::from(v.as_str())).collect();
+        for batch in data.chunks(50) {
+            column
+                .typed::<ByteArrayType>()
+                .write_batch(batch, None, None)
+                .unwrap();
+        }
+        column.close().unwrap();
+        row_group.close().unwrap();
+        writer.close().unwrap();
+        let buf = Bytes::from(buf);
+
+        let meta = ParquetRecordBatchReaderBuilder::try_new(buf.clone()).unwrap();
+        let col = meta.metadata().row_group(0).column(0);
+        assert!(col.encodings().any(|e| e == Encoding::RLE_DICTIONARY));
+        assert!(col.encodings().any(|e| e == Encoding::FSST));
+        assert!(col.dictionary_page_offset().unwrap() < col.data_page_offset());
+        assert!(col.symbol_table_page_offset().unwrap() < col.data_page_offset());
+
+        let expected = StringArray::from(values.clone());
+        for policy in [PageIndexPolicy::Skip, PageIndexPolicy::Required] {
+            let options = ArrowReaderOptions::new().with_page_index_policy(policy);
+            let reader =
+                ParquetRecordBatchReaderBuilder::try_new_with_options(buf.clone(), options.clone())
+                    .unwrap()
+                    .build()
+                    .unwrap();
+            let batches: Vec<_> = reader.map(|b| b.unwrap()).collect();
+            let got = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+            assert_eq!(
+                got.column(0).as_ref(),
+                &expected as &dyn Array,
+                "{policy:?}"
+            );
+
+            let reader =
+                ParquetRecordBatchReaderBuilder::try_new_with_options(buf.clone(), options)
+                    .unwrap()
+                    .with_row_selection(RowSelection::from(vec![
+                        RowSelector::skip(2500),
+                        RowSelector::select(30),
+                    ]))
+                    .build()
+                    .unwrap();
+            let batches: Vec<_> = reader.map(|b| b.unwrap()).collect();
+            let got = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+            assert_eq!(
+                got.column(0).as_ref(),
+                &expected.slice(2500, 30) as &dyn Array,
+                "{policy:?}"
+            );
+        }
+    }
+
+    /// FSST without a dictionary, in pages of 100 rows.
+    fn fsst_props() -> WriterProperties {
+        WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::FSST)
+            .set_data_page_row_count_limit(100)
+            .set_write_batch_size(100)
+            .build()
+    }
+
+    /// `values` written as the optional column `c`, UTF-8 or binary, with
+    /// [`fsst_props`]: once through the [`ArrowWriter`] and once through the
+    /// column writer.
+    fn write_fsst(values: &[Option<Vec<u8>>], utf8: bool) -> [Vec<u8>; 2] {
+        use crate::data_type::{ByteArray, ByteArrayType};
+        use crate::file::writer::SerializedFileWriter;
+        use crate::schema::parser::parse_message_type;
+
+        let arrow_file = {
+            let array: ArrayRef = match utf8 {
+                true => Arc::new(StringArray::from_iter(
+                    values
+                        .iter()
+                        .map(|v| v.as_deref().map(|v| std::str::from_utf8(v).unwrap())),
+                )),
+                false => Arc::new(BinaryArray::from_iter(values.iter().map(|v| v.as_deref()))),
+            };
+            let batch = RecordBatch::try_from_iter([("c", array)]).unwrap();
+            let mut buf = Vec::new();
+            let mut writer =
+                ArrowWriter::try_new(&mut buf, batch.schema(), Some(fsst_props())).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            buf
+        };
+        let column_writer_file = {
+            let schema = match utf8 {
+                true => "message m { optional binary c (UTF8); }",
+                false => "message m { optional binary c; }",
+            };
+            let schema = Arc::new(parse_message_type(schema).unwrap());
+            let mut buf = Vec::new();
+            let mut writer =
+                SerializedFileWriter::new(&mut buf, schema, fsst_props().into()).unwrap();
+            let mut row_group = writer.next_row_group().unwrap();
+            let mut column = row_group.next_column().unwrap().unwrap();
+            for chunk in values.chunks(100) {
+                let data: Vec<ByteArray> =
+                    chunk.iter().flatten().map(|v| v.clone().into()).collect();
+                let def: Vec<i16> = chunk.iter().map(|v| v.is_some() as i16).collect();
+                column
+                    .typed::<ByteArrayType>()
+                    .write_batch(&data, Some(&def), None)
+                    .unwrap();
+            }
+            column.close().unwrap();
+            row_group.close().unwrap();
+            writer.close().unwrap();
+            buf
+        };
+        [arrow_file, column_writer_file]
+    }
+
+    fn column_chunk(file: &[u8]) -> ColumnChunkMetaData {
+        let builder =
+            ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(file)).unwrap();
+        builder.metadata().row_group(0).column(0).clone()
+    }
+
+    #[test]
+    fn fsst_trains_on_first_page_with_string_bytes() {
+        let leading = 600;
+        let values: Vec<Option<Vec<u8>>> = (0..3000)
+            .map(|i| match i {
+                _ if i < leading / 2 => None,
+                _ if i < leading => Some(vec![]),
+                _ => Some(format!("https://example.com/catalog/item/{i}").into_bytes()),
+            })
+            .collect();
+        let raw_len: usize = values.iter().flatten().map(|v| v.len()).sum();
+        let expected = StringArray::from_iter(
+            values
+                .iter()
+                .map(|v| v.as_deref().map(|v| std::str::from_utf8(v).unwrap())),
+        );
+
+        for file in write_fsst(&values, true) {
+            let col = column_chunk(&file);
+            assert!(col.symbol_table_page_offset().unwrap() < col.data_page_offset());
+            assert!(
+                (col.compressed_size() as usize) < raw_len / 2,
+                "{} bytes for {raw_len} raw",
+                col.compressed_size()
+            );
+            assert_eq!(read_column(file).as_ref(), &expected as &dyn Array);
+        }
+    }
+
+    #[test]
+    fn fsst_falls_back_to_plain_when_it_does_not_shrink() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+        let mut rng = StdRng::seed_from_u64(42);
+        let random: Vec<Option<Vec<u8>>> = (0..3000)
+            .map(|_| Some((0..24).map(|_| rng.random::<u8>()).collect()))
+            .collect();
+        let mut leading_empty = random.clone();
+        leading_empty[..300].fill(Some(vec![]));
+
+        // Leading pages without string bytes are FSST pages, so they keep an
+        // (empty) symbol table; the pages after the fallback are PLAIN.
+        for (values, keeps_table) in [(&random, false), (&leading_empty, true)] {
+            let expected = BinaryArray::from_iter(values.iter().map(|v| v.as_deref()));
+            for file in write_fsst(values, false) {
+                let col = column_chunk(&file);
+                assert_eq!(col.symbol_table_page_offset().is_some(), keeps_table);
+                assert_eq!(col.encodings().any(|e| e == Encoding::FSST), keeps_table);
+                assert!(col.encodings().any(|e| e == Encoding::PLAIN));
+                assert_eq!(read_column(file).as_ref(), &expected as &dyn Array);
+            }
+        }
+    }
+
+    #[test]
+    fn fsst_chunk_without_string_bytes() {
+        for values in [vec![None; 500], vec![Some(vec![]); 500]] {
+            let expected = StringArray::from_iter(values.iter().map(|v| v.as_ref().map(|_| "")));
+            for file in write_fsst(&values, true) {
+                let col = column_chunk(&file);
+                assert!(col.symbol_table_page_offset().unwrap() < col.data_page_offset());
+                assert_eq!(read_column(file).as_ref(), &expected as &dyn Array);
+            }
+        }
+    }
+
+    #[test]
+    fn fsst_roundtrip_view_and_row_selection() {
+        use crate::arrow::arrow_reader::{ArrowReaderOptions, RowSelection, RowSelector};
+        use crate::basic::Compression;
+        use crate::file::metadata::PageIndexPolicy;
+
+        let values: Vec<Option<String>> = (0..5000)
+            .map(|i| match i % 7 {
+                0 => None,
+                1 => Some(String::new()),
+                _ => Some(format!("https://example.com/item/{i}?q=\u{e9}{}", i * 31)),
+            })
+            .collect();
+        let array = Arc::new(StringArray::from(values.clone())) as ArrayRef;
+        let schema = Arc::new(Schema::new(vec![Field::new("c", DataType::Utf8, true)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![array.clone()]).unwrap();
+
+        // The selections skip part of the first page, whole pages, and the
+        // first page outright, which defers the auxiliary pages.
+        let selections = [
+            vec![
+                RowSelector::skip(250),
+                RowSelector::select(100),
+                RowSelector::skip(1000),
+                RowSelector::select(17),
+            ],
+            vec![RowSelector::skip(3000), RowSelector::select(40)],
+        ];
+
+        // A small dictionary page limit makes the writer fall back from
+        // dictionary to FSST mid-chunk, so the chunk holds a dictionary page
+        // and a symbol table page.
+        for (dictionary, compression) in [
+            (false, Compression::UNCOMPRESSED),
+            (false, Compression::ZSTD(Default::default())),
+            (true, Compression::SNAPPY),
+        ] {
+            let props = WriterProperties::builder()
+                .set_dictionary_enabled(dictionary)
+                .set_dictionary_page_size_limit(1024)
+                .set_encoding(Encoding::FSST)
+                .set_compression(compression)
+                .set_data_page_row_count_limit(300)
+                .set_write_batch_size(100)
+                .set_max_row_group_row_count(Some(2000))
+                .build();
+            let mut buf = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut buf, schema.clone(), Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let buf = Bytes::from(buf);
+
+            let meta = ParquetRecordBatchReaderBuilder::try_new(buf.clone()).unwrap();
+            for row_group in meta.metadata().row_groups() {
+                let col = row_group.column(0);
+                assert!(col.encodings().any(|e| e == Encoding::FSST));
+                assert_eq!(col.dictionary_page_offset().is_some(), dictionary);
+                let table_offset = col.symbol_table_page_offset().unwrap();
+                let table_len = col.symbol_table_page_length().unwrap() as i64;
+                assert!(table_offset + table_len <= col.data_page_offset());
+                assert_eq!(
+                    col.byte_range().0 as i64,
+                    table_offset
+                        .min(col.data_page_offset())
+                        .min(col.dictionary_page_offset().unwrap_or(i64::MAX))
+                );
+            }
+
+            for (data_type, policy) in [
+                (DataType::Utf8, PageIndexPolicy::Skip),
+                (DataType::LargeUtf8, PageIndexPolicy::Required),
+                (DataType::Utf8View, PageIndexPolicy::Skip),
+                (DataType::Utf8View, PageIndexPolicy::Required),
+            ] {
+                let context =
+                    format!("{data_type} {policy:?} dictionary={dictionary} {compression}");
+                let read_schema =
+                    Arc::new(Schema::new(vec![Field::new("c", data_type.clone(), true)]));
+                let options = ArrowReaderOptions::new()
+                    .with_schema(read_schema)
+                    .with_page_index_policy(policy);
+
+                let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
+                    buf.clone(),
+                    options.clone(),
+                )
+                .unwrap()
+                .build()
+                .unwrap();
+                let batches: Vec<_> = reader.map(|b| b.unwrap()).collect();
+                let got = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+                let got = arrow_cast::cast(got.column(0), &DataType::Utf8).unwrap();
+                assert_eq!(got.as_ref(), array.as_ref(), "{context}");
+
+                for selection in &selections {
+                    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
+                        buf.clone(),
+                        options.clone(),
+                    )
+                    .unwrap()
+                    .with_row_selection(RowSelection::from(selection.clone()))
+                    .build()
+                    .unwrap();
+                    let batches: Vec<_> = reader.map(|b| b.unwrap()).collect();
+                    let got =
+                        arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+                    let got = arrow_cast::cast(got.column(0), &DataType::Utf8).unwrap();
+                    let mut expected = vec![];
+                    let mut row = 0;
+                    for selector in selection {
+                        if !selector.skip {
+                            expected.extend_from_slice(&values[row..row + selector.row_count]);
+                        }
+                        row += selector.row_count;
+                    }
+                    assert_eq!(
+                        got.as_ref(),
+                        &StringArray::from(expected) as &dyn Array,
+                        "{context} {selection:?}"
+                    );
+                }
             }
         }
     }

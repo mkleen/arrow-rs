@@ -69,6 +69,21 @@ pub trait Encoder<T: DataType>: Send {
     /// Flushes the underlying byte buffer that's being processed by this encoder, and
     /// return the immutable copy of it. This will also reset the internal state.
     fn flush_buffer(&mut self) -> Result<Bytes>;
+
+    /// Returns the body of the chunk's FSST symbol table page once it is
+    /// known. It must be written before every data page of the chunk,
+    /// including pages already returned. With `chunk_end` set, no more pages
+    /// follow, and an encoder that has returned FSST pages returns its table
+    /// now if it has not yet.
+    fn flush_symbol_table_page(&mut self, _chunk_end: bool) -> Option<Bytes> {
+        None
+    }
+
+    /// Whether data pages must wait for a symbol table page not yet returned
+    /// by [`Self::flush_symbol_table_page`].
+    fn awaits_symbol_table(&self) -> bool {
+        false
+    }
 }
 
 /// Gets a encoder for the particular data type `T` and encoding `encoding`. Memory usage

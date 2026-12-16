@@ -16,7 +16,7 @@ use std::str;
 
 use crate::basic::{
     BoundaryOrder, Compression, ConvertedType, Encoding, EncodingMask, LogicalType, PageType,
-    SortOrder, Type,
+    SortOrder, SymbolTableType, Type,
 };
 use crate::column::page::{CompressedPage, Page, PageWriteSpec, PageWriter};
 use crate::column::writer::encoder::{ColumnValueEncoder, ColumnValueEncoderImpl, ColumnValues};
@@ -220,16 +220,33 @@ impl ColumnCloseResult {
     /// dictionary page to move it to offset 0 and shift every data page after
     /// it. A `dictionary_len` of 0 (no dictionary page) leaves the result
     /// unchanged.
-    pub fn update_dictionary_location(mut self, dictionary_len: usize) -> Result<Self> {
-        if dictionary_len > 0 {
-            self.metadata = self
+    pub fn update_dictionary_location(self, dictionary_len: usize) -> Result<Self> {
+        self.update_leading_page_locations(dictionary_len, 0)
+    }
+
+    /// [`Self::update_dictionary_location`] for a chunk that may also hold an
+    /// FSST symbol table page of `symbol_table_len` bytes, laid out after the
+    /// dictionary page and before the data pages.
+    pub(crate) fn update_leading_page_locations(
+        mut self,
+        dictionary_len: usize,
+        symbol_table_len: usize,
+    ) -> Result<Self> {
+        let leading_len = dictionary_len + symbol_table_len;
+        if leading_len > 0 {
+            let mut builder = self
                 .metadata
                 .into_builder()
-                .set_dictionary_page_offset(Some(0))
-                .set_data_page_offset(dictionary_len as i64)
-                .build()?;
+                .set_data_page_offset(leading_len as i64);
+            if dictionary_len > 0 {
+                builder = builder.set_dictionary_page_offset(Some(0));
+            }
+            if symbol_table_len > 0 {
+                builder = builder.set_symbol_table_page_offset(Some(dictionary_len as i64));
+            }
+            self.metadata = builder.build()?;
             if let Some(offset_index) = self.offset_index.as_mut() {
-                let mut offset = dictionary_len as i64;
+                let mut offset = leading_len as i64;
                 for location in &mut offset_index.page_locations {
                     location.offset = offset;
                     offset += location.compressed_page_size as i64;
@@ -300,6 +317,8 @@ struct ColumnMetrics<T: Default> {
     total_compressed_size: u64,
     total_num_values: u64,
     dictionary_page_offset: Option<u64>,
+    /// Offset and length, header included, of the FSST symbol table page
+    symbol_table_page: Option<(u64, u64)>,
     data_page_offset: Option<u64>,
     min_column_value: Option<T>,
     max_column_value: Option<T>,
@@ -815,6 +834,9 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
         if self.encoder.has_dictionary() && self.column_metrics.total_rows_written > 0 {
             self.write_dictionary_page()?;
         }
+        if let Some(symbol_table) = self.encoder.flush_symbol_table_page(true) {
+            self.write_symbol_table_page(symbol_table)?;
+        }
         self.flush_data_pages()?;
         let metadata = self.build_column_metadata()?;
         self.page_writer.close()?;
@@ -1236,7 +1258,26 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
             self.add_data_page()?;
         }
         self.write_dictionary_page()?;
-        self.flush_data_pages()?;
+        // An FSST symbol table page must precede every data page, so hold the
+        // dictionary-encoded pages back until it is written.
+        if !self.holds_data_pages() {
+            self.flush_data_pages()?;
+        }
+        Ok(())
+    }
+
+    /// Whether data pages wait for a dictionary or FSST symbol table page
+    /// still to come, on a page writer that lays pages out in the order it
+    /// receives them.
+    fn holds_data_pages(&self) -> bool {
+        !self.page_writer.defers_dictionary_ordering()
+            && (self.encoder.has_dictionary() || self.encoder.awaits_symbol_table())
+    }
+
+    fn write_held_pages(&mut self) -> Result<()> {
+        while let Some(page) = self.data_pages.pop_front() {
+            self.write_data_page(page)?;
+        }
         Ok(())
     }
 
@@ -1505,6 +1546,14 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
 
         // Extract encoded values
         let values_data = self.encoder.flush_data_page()?;
+        if let Some(symbol_table) = self.encoder.flush_symbol_table_page(false) {
+            self.write_symbol_table_page(symbol_table)?;
+        }
+        // Pages held for a symbol table go out once it is written, or once
+        // the chunk has fallen back to an encoding that needs none.
+        if !self.holds_data_pages() {
+            self.write_held_pages()?;
+        }
 
         let max_def_level = self.descr.max_def_level();
         let max_rep_level = self.descr.max_rep_level();
@@ -1654,7 +1703,10 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
         // that defers final layout (the Arrow path) instead orders pages itself
         // at flush, so we stream the data pages straight through and never let
         // them accumulate in memory.
-        if self.encoder.has_dictionary() && !self.page_writer.defers_dictionary_ordering() {
+        //
+        // Likewise, FSST pages wait for the chunk's symbol table page, which
+        // can be trained after the first pages are encoded.
+        if self.holds_data_pages() || !self.data_pages.is_empty() {
             self.data_pages.push_back(compressed_page);
         } else {
             self.write_data_page(compressed_page)?;
@@ -1676,11 +1728,7 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
             self.add_data_page()?;
         }
 
-        while let Some(page) = self.data_pages.pop_front() {
-            self.write_data_page(page)?;
-        }
-
-        Ok(())
+        self.write_held_pages()
     }
 
     /// Assembles column chunk metadata.
@@ -1700,7 +1748,17 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
             .set_total_uncompressed_size(total_uncompressed_size)
             .set_num_values(num_values)
             .set_data_page_offset(data_page_offset)
-            .set_dictionary_page_offset(dict_page_offset);
+            .set_dictionary_page_offset(dict_page_offset)
+            .set_symbol_table_page_offset(
+                self.column_metrics
+                    .symbol_table_page
+                    .map(|(offset, _)| offset as i64),
+            )
+            .set_symbol_table_page_length(
+                self.column_metrics
+                    .symbol_table_page
+                    .map(|(_, len)| len as i32),
+            );
 
         if self.column_props.statistics_enabled != EnabledStatistics::None {
             let backwards_compatible_min_max = self.descr.sort_order().is_signed();
@@ -1822,6 +1880,29 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
         Ok(())
     }
 
+    /// Writes an FSST symbol table page into the underlying sink.
+    fn write_symbol_table_page(&mut self, buf: Bytes) -> Result<()> {
+        let uncompressed_size = buf.len();
+        let (buf, is_compressed) = match self.compressor.as_mut() {
+            Some(compressor) => {
+                let mut output_buf = Vec::with_capacity(uncompressed_size);
+                compressor.compress(&buf, &mut output_buf)?;
+                (Bytes::from(output_buf), true)
+            }
+            None => (buf, false),
+        };
+        let page = Page::SymbolTablePage {
+            buf,
+            table_type: SymbolTableType::FSST,
+            is_compressed,
+        };
+        let page_spec = self
+            .page_writer
+            .write_page(CompressedPage::new(page, uncompressed_size))?;
+        self.update_metrics_for_page(page_spec);
+        Ok(())
+    }
+
     /// Updates column writer metrics with each page metadata.
     #[inline]
     fn update_metrics_for_page(&mut self, page_spec: PageWriteSpec) {
@@ -1842,6 +1923,14 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
                     "Dictionary offset is already set"
                 );
                 self.column_metrics.dictionary_page_offset = Some(page_spec.offset);
+            }
+            PageType::SYMBOL_TABLE_PAGE => {
+                assert!(
+                    self.column_metrics.symbol_table_page.is_none(),
+                    "Symbol table page is already set"
+                );
+                self.column_metrics.symbol_table_page =
+                    Some((page_spec.offset, page_spec.bytes_written));
             }
             PageType::INDEX_PAGE => {}
         }
@@ -5859,7 +5948,7 @@ mod tests {
                 PageType::DICTIONARY_PAGE => {
                     collected.dict_page_size = collected.dict_page_size.max(page.buffer().len());
                 }
-                PageType::INDEX_PAGE => {}
+                PageType::INDEX_PAGE | PageType::SYMBOL_TABLE_PAGE => {}
             }
         }
         collected

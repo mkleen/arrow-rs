@@ -21,9 +21,10 @@ use crate::arrow::array_reader::{ArrayReader, read_records, skip_records};
 use crate::arrow::buffer::{dictionary_buffer::DictionaryBuffer, offset_buffer::OffsetBuffer};
 use crate::arrow::record_reader::GenericRecordReader;
 use crate::arrow::schema::parquet_to_arrow_field;
-use crate::basic::{ConvertedType, Encoding, Type};
+use crate::basic::{ConvertedType, Encoding, SymbolTableType, Type};
 use crate::column::page::PageIterator;
 use crate::column::reader::decoder::{ColumnValueDecoder, normalize_fixed_len_byte_array_payload};
+use crate::encodings::fsst::FsstTable;
 use crate::encodings::rle::{MAX_RLE_DICTIONARY_BIT_WIDTH, RleDecoder};
 use crate::errors::{ParquetError, Result};
 use crate::schema::types::ColumnDescPtr;
@@ -323,6 +324,9 @@ struct DictionaryDecoder<K, V> {
     /// The current dictionary
     dict: Option<ArrayRef>,
 
+    /// The column chunk's FSST symbol table
+    symbol_table: Option<Arc<FsstTable>>,
+
     /// Dictionary decoder
     decoder: Option<MaybeDictionaryDecoder>,
 
@@ -351,6 +355,7 @@ where
 
         Self {
             dict: None,
+            symbol_table: None,
             decoder: None,
             validate_utf8,
             value_type,
@@ -407,6 +412,11 @@ where
         Ok(())
     }
 
+    fn set_symbol_table(&mut self, buf: Bytes, table_type: SymbolTableType) -> Result<()> {
+        self.symbol_table = Some(Arc::new(FsstTable::parse(&buf, table_type)?));
+        Ok(())
+    }
+
     fn set_data(
         &mut self,
         encoding: Encoding,
@@ -444,6 +454,7 @@ where
                 num_levels,
                 num_values,
                 self.validate_utf8,
+                self.symbol_table.as_ref(),
             )?),
         };
 
@@ -806,7 +817,7 @@ mod tests {
         let data_type = utf8_dictionary();
         let data = vec!["hello", "world", "a", "b"];
 
-        let (pages, encoded_dictionary) = byte_array_all_encodings(data.clone());
+        let (pages, encoded_dictionary, symbol_table) = byte_array_all_encodings(data.clone());
         let num_encodings = pages.len();
 
         let column_desc = utf8_column();
@@ -814,6 +825,10 @@ mod tests {
 
         decoder
             .set_dict(encoded_dictionary, 4, Encoding::RLE_DICTIONARY, false)
+            .unwrap();
+
+        decoder
+            .set_symbol_table(symbol_table, SymbolTableType::FSST)
             .unwrap();
 
         // Read all pages into single buffer
@@ -851,7 +866,7 @@ mod tests {
         let data_type = utf8_dictionary();
         let data = vec!["hello", "world", "a", "b"];
 
-        let (pages, encoded_dictionary) = byte_array_all_encodings(data.clone());
+        let (pages, encoded_dictionary, symbol_table) = byte_array_all_encodings(data.clone());
         let num_encodings = pages.len();
 
         let column_desc = utf8_column();
@@ -859,6 +874,10 @@ mod tests {
 
         decoder
             .set_dict(encoded_dictionary, 4, Encoding::RLE_DICTIONARY, false)
+            .unwrap();
+
+        decoder
+            .set_symbol_table(symbol_table, SymbolTableType::FSST)
             .unwrap();
 
         // Read all pages into single buffer
@@ -918,13 +937,18 @@ mod tests {
     #[test]
     fn test_nulls() {
         let data_type = utf8_dictionary();
-        let (pages, encoded_dictionary) = byte_array_all_encodings(Vec::<&str>::new());
+        let (pages, encoded_dictionary, symbol_table) =
+            byte_array_all_encodings(Vec::<&str>::new());
 
         let column_desc = utf8_column();
         let mut decoder = DictionaryDecoder::new(&column_desc);
 
         decoder
             .set_dict(encoded_dictionary, 4, Encoding::PLAIN_DICTIONARY, false)
+            .unwrap();
+
+        decoder
+            .set_symbol_table(symbol_table, SymbolTableType::FSST)
             .unwrap();
 
         for (encoding, page) in pages.clone() {

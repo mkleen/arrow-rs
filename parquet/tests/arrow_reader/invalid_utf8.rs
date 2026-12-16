@@ -135,6 +135,7 @@ const STRING_ENCODINGS: &[Option<Encoding>] = &[
     Some(Encoding::PLAIN),
     Some(Encoding::DELTA_LENGTH_BYTE_ARRAY),
     Some(Encoding::DELTA_BYTE_ARRAY),
+    Some(Encoding::FSST),
 ];
 
 /// Invalid Utf-8 sequence in the first character

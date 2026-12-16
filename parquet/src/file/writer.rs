@@ -722,11 +722,8 @@ impl<'a, W: Write + Send> SerializedRowGroupWriter<'a, W> {
     ) -> Result<()> {
         // Position a reader at the start of the buffered chunk, then splice the
         // bytes through the shared streaming path.
-        let metadata = &close.metadata;
-        let src_offset = metadata
-            .dictionary_page_offset()
-            .unwrap_or_else(|| metadata.data_page_offset());
-        let read = reader.get_read(src_offset as _)?;
+        let (src_offset, _) = close.metadata.try_byte_range()?;
+        let read = reader.get_read(src_offset)?;
         self.append_column_from_read(read, close)
     }
 
@@ -820,10 +817,8 @@ impl<'a, W: Write + Send> SerializedRowGroupWriter<'a, W> {
             ));
         }
 
-        let src_offset = metadata
-            .dictionary_page_offset()
-            .unwrap_or_else(|| metadata.data_page_offset());
-        let src_length = metadata.compressed_size();
+        let (src_offset, src_length) = metadata.try_byte_range()?;
+        let (src_offset, src_length) = (src_offset as i64, src_length as i64);
         let write_offset = self.buf.bytes_written();
         Ok((src_offset, src_length, write_offset))
     }
@@ -850,6 +845,8 @@ impl<'a, W: Write + Send> SerializedRowGroupWriter<'a, W> {
             .set_num_values(metadata.num_values())
             .set_data_page_offset(map_offset(src_data_offset))
             .set_dictionary_page_offset(src_dictionary_offset.map(map_offset))
+            .set_symbol_table_page_offset(metadata.symbol_table_page_offset().map(map_offset))
+            .set_symbol_table_page_length(metadata.symbol_table_page_length())
             .set_unencoded_byte_array_data_bytes(metadata.unencoded_byte_array_data_bytes());
 
         if let Some(rep_hist) = metadata.repetition_level_histogram() {
@@ -1711,6 +1708,15 @@ mod tests {
                         is_sorted,
                     }
                 }
+                Page::SymbolTablePage {
+                    ref buf,
+                    table_type,
+                    ..
+                } => Page::SymbolTablePage {
+                    buf: Bytes::from(compress_helper(compressor.as_mut(), buf)),
+                    table_type,
+                    is_compressed: compressor.is_some(),
+                },
             };
 
             let compressed_page = CompressedPage::new(compressed_page, uncompressed_len);
@@ -2754,6 +2760,47 @@ mod tests {
             rg_out.close().unwrap();
         }
         writer.close().unwrap();
+    }
+
+    #[test]
+    fn test_append_column_rejects_negative_offsets() {
+        let file = get_test_file("alltypes_tiny_pages.parquet");
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&file)
+            .unwrap();
+        let schema = metadata.file_metadata().schema_descr().root_schema_ptr();
+        let rg = metadata.row_group(0);
+        let column = rg.column(0);
+        let corrupt = [
+            column
+                .clone()
+                .into_builder()
+                .set_data_page_offset(-1)
+                .set_dictionary_page_offset(None)
+                .build()
+                .unwrap(),
+            column
+                .clone()
+                .into_builder()
+                .set_total_compressed_size(-1)
+                .build()
+                .unwrap(),
+        ];
+        for metadata in corrupt {
+            let props = Arc::new(WriterProperties::builder().build());
+            let mut writer = SerializedFileWriter::new(Vec::new(), schema.clone(), props).unwrap();
+            let mut rg_out = writer.next_row_group().unwrap();
+            let result = ColumnCloseResult {
+                bytes_written: 0,
+                rows_written: rg.num_rows() as _,
+                metadata,
+                bloom_filter: None,
+                column_index: None,
+                offset_index: None,
+            };
+            let err = rg_out.append_column(&file, result).unwrap_err();
+            assert!(err.to_string().contains("negative"), "{err}");
+        }
     }
 
     #[test]

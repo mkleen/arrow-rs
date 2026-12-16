@@ -10,6 +10,7 @@ use crate::column::writer::encoder::{
 use crate::column::writer::{compare_greater_byte_array_decimals, is_decimal_descr};
 use crate::data_type::{AsBytes, ByteArray, Int32Type};
 use crate::encodings::encoding::{DeltaBitPackEncoder, Encoder};
+use crate::encodings::fsst::FsstChunkEncoder;
 use crate::encodings::rle::RleEncoder;
 use crate::errors::{ParquetError, Result};
 use crate::file::properties::{
@@ -29,6 +30,7 @@ use arrow_array::{
 };
 use arrow_buffer::{ArrowNativeType, BooleanBufferBuilder, Buffer};
 use arrow_schema::DataType;
+use bytes::Bytes;
 use std::sync::{Arc, Weak};
 
 macro_rules! downcast_dict_impl {
@@ -132,6 +134,13 @@ enum FallbackEncoderImpl {
         prefix_lengths: Box<DeltaBitPackEncoder<Int32Type>>,
         suffix_lengths: Box<DeltaBitPackEncoder<Int32Type>>,
     },
+    /// Raw values are buffered because the symbol table is trained on the
+    /// first page at flush time.
+    Fsst {
+        buffer: Vec<u8>,
+        lengths: Vec<usize>,
+        chunk: Box<FsstChunkEncoder>,
+    },
 }
 
 impl FallbackEncoder {
@@ -157,6 +166,11 @@ impl FallbackEncoder {
                 last_value: vec![],
                 prefix_lengths: Box::new(DeltaBitPackEncoder::new()),
                 suffix_lengths: Box::new(DeltaBitPackEncoder::new()),
+            },
+            Encoding::FSST => FallbackEncoderImpl::Fsst {
+                buffer: vec![],
+                lengths: vec![],
+                chunk: Box::default(),
             },
             _ => {
                 return Err(general_err!(
@@ -221,6 +235,17 @@ impl FallbackEncoder {
                     self.variable_length_bytes += value.len() as i64;
                 }
             }
+            FallbackEncoderImpl::Fsst {
+                buffer, lengths, ..
+            } => {
+                for &idx in indices {
+                    let value = values.value(idx);
+                    let value = value.as_ref();
+                    buffer.extend_from_slice(value);
+                    lengths.push(value.len());
+                    self.variable_length_bytes += value.len() as i64;
+                }
+            }
         }
     }
 
@@ -231,6 +256,10 @@ impl FallbackEncoder {
     fn estimated_data_page_size(&self) -> usize {
         match &self.encoder {
             FallbackEncoderImpl::Plain { buffer, .. } => buffer.len(),
+            // Upper bound: the compressed size is only known after training.
+            FallbackEncoderImpl::Fsst {
+                buffer, lengths, ..
+            } => buffer.len() + lengths.len() * 4,
             FallbackEncoderImpl::DeltaLength { buffer, lengths } => {
                 buffer.len() + lengths.estimated_data_encoded_size()
             }
@@ -280,6 +309,22 @@ impl FallbackEncoder {
                 buffer.clear();
                 last_value.clear();
                 (out, Encoding::DELTA_BYTE_ARRAY)
+            }
+            FallbackEncoderImpl::Fsst {
+                buffer,
+                lengths,
+                chunk,
+            } => {
+                let mut values = Vec::with_capacity(lengths.len());
+                let mut start = 0;
+                for len in lengths.iter() {
+                    values.push(&buffer[start..start + len]);
+                    start += len;
+                }
+                let page = chunk.encode_page(&values)?;
+                buffer.clear();
+                lengths.clear();
+                page
             }
         };
 
@@ -1068,6 +1113,20 @@ impl ColumnValueEncoder for ByteArrayEncoder {
         match &mut self.dict_encoder {
             Some(encoder) => Ok(encoder.flush_data_page(min_value, max_value)),
             _ => self.fallback.flush_data_page(min_value, max_value),
+        }
+    }
+
+    fn flush_symbol_table_page(&mut self, chunk_end: bool) -> Option<Bytes> {
+        match &mut self.fallback.encoder {
+            FallbackEncoderImpl::Fsst { chunk, .. } => chunk.take_symbol_table_page(chunk_end),
+            _ => None,
+        }
+    }
+
+    fn awaits_symbol_table(&self) -> bool {
+        match &self.fallback.encoder {
+            FallbackEncoderImpl::Fsst { chunk, .. } => chunk.awaits_symbol_table(),
+            _ => false,
         }
     }
 

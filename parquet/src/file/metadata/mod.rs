@@ -914,6 +914,8 @@ pub struct ColumnChunkMetaData {
     data_page_offset: i64,
     index_page_offset: Option<i64>,
     dictionary_page_offset: Option<i64>,
+    symbol_table_page_offset: Option<i64>,
+    symbol_table_page_length: Option<i32>,
     statistics: Option<Statistics>,
     geo_statistics: Option<Box<geo_statistics::GeospatialStatistics>>,
     encoding_stats: Option<ParquetPageEncodingStats>,
@@ -1148,22 +1150,39 @@ impl ColumnChunkMetaData {
         self.dictionary_page_offset
     }
 
+    /// Returns the offset of the FSST symbol table page, if any.
+    pub fn symbol_table_page_offset(&self) -> Option<i64> {
+        self.symbol_table_page_offset
+    }
+
+    /// Returns the length in bytes of the FSST symbol table page, if any.
+    pub fn symbol_table_page_length(&self) -> Option<i32> {
+        self.symbol_table_page_length
+    }
+
     /// Returns the offset and length in bytes of the column chunk within the file
     ///
     /// # Panics
     ///
     /// Panics if the column start offset or the compressed size is negative
     pub fn byte_range(&self) -> (u64, u64) {
-        let col_start = match self.dictionary_page_offset() {
-            Some(dictionary_page_offset) => dictionary_page_offset,
-            None => self.data_page_offset(),
-        };
+        self.try_byte_range()
+            .expect("column start and length should not be negative")
+    }
+
+    /// [`Self::byte_range`], or an error if the start or length is negative.
+    pub(crate) fn try_byte_range(&self) -> Result<(u64, u64)> {
+        let col_start = [self.dictionary_page_offset, self.symbol_table_page_offset]
+            .into_iter()
+            .flatten()
+            .fold(self.data_page_offset(), i64::min);
         let col_len = self.compressed_size();
-        assert!(
-            col_start >= 0 && col_len >= 0,
-            "column start and length should not be negative"
-        );
-        (col_start as u64, col_len as u64)
+        match (u64::try_from(col_start), u64::try_from(col_len)) {
+            (Ok(start), Ok(len)) => Ok((start, len)),
+            _ => Err(general_err!(
+                "column chunk has negative start {col_start} or length {col_len}"
+            )),
+        }
     }
 
     /// Returns statistics that are set for this column chunk,
@@ -1354,6 +1373,8 @@ impl ColumnChunkMetaDataBuilder {
             data_page_offset: 0,
             index_page_offset: None,
             dictionary_page_offset: None,
+            symbol_table_page_offset: None,
+            symbol_table_page_length: None,
             statistics: None,
             geo_statistics: None,
             encoding_stats: None,
@@ -1432,6 +1453,18 @@ impl ColumnChunkMetaDataBuilder {
     /// Sets optional dictionary page offset in bytes.
     pub fn set_dictionary_page_offset(mut self, value: Option<i64>) -> Self {
         self.0.dictionary_page_offset = value;
+        self
+    }
+
+    /// Sets the optional FSST symbol table page offset in bytes.
+    pub fn set_symbol_table_page_offset(mut self, value: Option<i64>) -> Self {
+        self.0.symbol_table_page_offset = value;
+        self
+    }
+
+    /// Sets the optional FSST symbol table page length in bytes.
+    pub fn set_symbol_table_page_length(mut self, value: Option<i32>) -> Self {
+        self.0.symbol_table_page_length = value;
         self
     }
 
@@ -2405,9 +2438,9 @@ mod tests {
 
         // Base size without page index
         #[cfg(not(feature = "encryption"))]
-        let base_expected_size = 2798;
+        let base_expected_size = 2894;
         #[cfg(feature = "encryption")]
-        let base_expected_size = 2966;
+        let base_expected_size = 3062;
 
         assert_eq!(parquet_meta.memory_size(), base_expected_size);
 
@@ -2442,9 +2475,9 @@ mod tests {
 
         // Size with page index (includes Arc overhead plus PageIndex heap size)
         #[cfg(not(feature = "encryption"))]
-        let bigger_expected_size = 3296;
+        let bigger_expected_size = 3392;
         #[cfg(feature = "encryption")]
-        let bigger_expected_size = 3464;
+        let bigger_expected_size = 3560;
 
         // more set fields means more memory usage
         assert!(bigger_expected_size > base_expected_size);
@@ -2491,7 +2524,7 @@ mod tests {
             .set_row_groups(row_group_meta.clone())
             .build();
 
-        let base_expected_size = 2074;
+        let base_expected_size = 2122;
         assert_eq!(parquet_meta_data.memory_size(), base_expected_size);
 
         let footer_key = b"0123456789012345";
@@ -2517,7 +2550,7 @@ mod tests {
             .set_file_decryptor(Some(decryptor))
             .build();
 
-        let expected_size_with_decryptor = 3104;
+        let expected_size_with_decryptor = 3152;
         assert!(expected_size_with_decryptor > base_expected_size);
 
         assert_eq!(

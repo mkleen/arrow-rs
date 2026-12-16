@@ -10,6 +10,7 @@ use crate::basic::{ConvertedType, Encoding, Type as PhysicalType};
 use crate::column::page::{PageIterator, PageReader};
 use crate::data_type::{ByteArray, ByteArrayType, Int32Type};
 use crate::encodings::encoding::{DictEncoder, Encoder, get_encoder};
+use crate::encodings::fsst::FsstChunkEncoder;
 use crate::errors::Result;
 use crate::schema::types::{ColumnDescPtr, ColumnDescriptor, ColumnPath, Type};
 
@@ -51,11 +52,14 @@ pub fn encode_dictionary(data: &[ByteArray]) -> (Bytes, Bytes) {
 /// Encodes `data` in all the possible encodings
 ///
 /// Returns an array of data with its associated encoding, along with an encoded dictionary
+/// Returns `data` encoded as a page in each encoding, the dictionary page for
+/// the dictionary encodings, and the symbol table page for [`Encoding::FSST`].
 pub fn byte_array_all_encodings(
     data: Vec<impl Into<ByteArray>>,
-) -> (Vec<(Encoding, Bytes)>, Bytes) {
+) -> (Vec<(Encoding, Bytes)>, Bytes, Bytes) {
     let data: Vec<_> = data.into_iter().map(Into::into).collect();
     let (encoded_dictionary, encoded_rle) = encode_dictionary(&data);
+    let (fsst_page, symbol_table) = encode_fsst(&data);
 
     // A column chunk with all the encodings!
     let pages = vec![
@@ -68,11 +72,21 @@ pub fn byte_array_all_encodings(
             Encoding::DELTA_LENGTH_BYTE_ARRAY,
             encode_byte_array(Encoding::DELTA_LENGTH_BYTE_ARRAY, &data),
         ),
+        (Encoding::FSST, fsst_page),
         (Encoding::PLAIN_DICTIONARY, encoded_rle.clone()),
         (Encoding::RLE_DICTIONARY, encoded_rle),
     ];
 
-    (pages, encoded_dictionary)
+    (pages, encoded_dictionary, symbol_table)
+}
+
+/// Encodes `data` as one FSST page, even where FSST does not shrink it,
+/// returning it and its symbol table page.
+fn encode_fsst(data: &[ByteArray]) -> (Bytes, Bytes) {
+    let values: Vec<&[u8]> = data.iter().map(|v| v.data()).collect();
+    let mut encoder = FsstChunkEncoder::trained_on(&values);
+    let (page, _) = encoder.encode_page(&values).unwrap();
+    (page.into(), encoder.take_symbol_table_page(true).unwrap())
 }
 
 /// Build a real `PrimitiveArrayReader<Int32Type>` from raw non-null values

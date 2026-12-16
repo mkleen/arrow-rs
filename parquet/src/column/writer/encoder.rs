@@ -198,6 +198,21 @@ pub trait ColumnValueEncoder {
     /// Flush the next data page for this column chunk
     fn flush_data_page(&mut self) -> Result<DataPageValues<Self::T>>;
 
+    /// Returns the body of the chunk's FSST symbol table page once it is
+    /// known. It must be written before every data page of the chunk,
+    /// including pages already returned. With `chunk_end` set, no more pages
+    /// follow, and an encoder that has returned FSST pages returns its table
+    /// now if it has not yet.
+    fn flush_symbol_table_page(&mut self, _chunk_end: bool) -> Option<Bytes> {
+        None
+    }
+
+    /// Whether data pages must wait for a symbol table page not yet returned
+    /// by [`Self::flush_symbol_table_page`].
+    fn awaits_symbol_table(&self) -> bool {
+        false
+    }
+
     /// Flushes bloom filter if enabled and returns it, otherwise returns `None`. Subsequent writes
     /// will *not* be tracked by the bloom filter as it is empty since. This should be called once
     /// near the end of encoding.
@@ -465,6 +480,14 @@ impl<T: DataType> ColumnValueEncoder for ColumnValueEncoderImpl<T> {
             nan_count: self.nan_count.take(),
             variable_length_bytes: self.variable_length_bytes.take(),
         })
+    }
+
+    fn flush_symbol_table_page(&mut self, chunk_end: bool) -> Option<Bytes> {
+        self.encoder.flush_symbol_table_page(chunk_end)
+    }
+
+    fn awaits_symbol_table(&self) -> bool {
+        self.encoder.awaits_symbol_table()
     }
 
     fn flush_geospatial_statistics(&mut self) -> Option<Box<GeospatialStatistics>> {

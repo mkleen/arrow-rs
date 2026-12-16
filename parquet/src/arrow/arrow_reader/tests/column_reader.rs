@@ -394,6 +394,7 @@ fn test_utf8_single_column_reader_test() {
         Encoding::RLE_DICTIONARY,
         Encoding::DELTA_LENGTH_BYTE_ARRAY,
         Encoding::DELTA_BYTE_ARRAY,
+        Encoding::FSST,
     ];
 
     run_single_column_reader_tests::<ByteArrayType, _, RandUtf8Gen>(

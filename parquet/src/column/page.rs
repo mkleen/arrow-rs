@@ -6,10 +6,10 @@
 
 use bytes::Bytes;
 
-use crate::basic::{Encoding, PageType};
+use crate::basic::{Encoding, PageType, SymbolTableType};
 use crate::errors::{ParquetError, Result};
 use crate::file::metadata::thrift::{
-    DataPageHeader, DataPageHeaderV2, DictionaryPageHeader, PageHeader,
+    DataPageHeader, DataPageHeaderV2, DictionaryPageHeader, PageHeader, SymbolTablePageHeader,
 };
 use crate::file::statistics::{Statistics, page_stats_to_thrift};
 
@@ -67,6 +67,16 @@ pub enum Page {
         /// Is dictionary page sorted
         is_sorted: bool,
     },
+    /// FSST symbol table page, shared by the [`Encoding::FSST`] data pages of a
+    /// column chunk.
+    SymbolTablePage {
+        /// The underlying data buffer
+        buf: Bytes,
+        /// Code width of the table
+        table_type: SymbolTableType,
+        /// Whether `buf` is compressed with the column chunk's codec
+        is_compressed: bool,
+    },
 }
 
 impl Page {
@@ -76,6 +86,7 @@ impl Page {
             Page::DataPage { .. } => PageType::DATA_PAGE,
             Page::DataPageV2 { .. } => PageType::DATA_PAGE_V2,
             Page::DictionaryPage { .. } => PageType::DICTIONARY_PAGE,
+            Page::SymbolTablePage { .. } => PageType::SYMBOL_TABLE_PAGE,
         }
     }
 
@@ -95,6 +106,7 @@ impl Page {
             Page::DataPage { buf, .. } => buf,
             Page::DataPageV2 { buf, .. } => buf,
             Page::DictionaryPage { buf, .. } => buf,
+            Page::SymbolTablePage { buf, .. } => buf,
         }
     }
 
@@ -104,6 +116,7 @@ impl Page {
             Page::DataPage { num_values, .. } => *num_values,
             Page::DataPageV2 { num_values, .. } => *num_values,
             Page::DictionaryPage { num_values, .. } => *num_values,
+            Page::SymbolTablePage { .. } => 0,
         }
     }
 
@@ -113,6 +126,7 @@ impl Page {
             Page::DataPage { encoding, .. } => *encoding,
             Page::DataPageV2 { encoding, .. } => *encoding,
             Page::DictionaryPage { encoding, .. } => *encoding,
+            Page::SymbolTablePage { .. } => Encoding::FSST,
         }
     }
 
@@ -121,7 +135,7 @@ impl Page {
         match self {
             Page::DataPage { statistics, .. } => statistics.as_ref(),
             Page::DataPageV2 { statistics, .. } => statistics.as_ref(),
-            Page::DictionaryPage { .. } => None,
+            Page::DictionaryPage { .. } | Page::SymbolTablePage { .. } => None,
         }
     }
 }
@@ -223,6 +237,7 @@ impl CompressedPage {
             index_page_header: None,
             dictionary_page_header: None,
             data_page_header_v2: None,
+            symbol_table_page_header: None,
         };
 
         match self.compressed_page {
@@ -270,6 +285,16 @@ impl CompressedPage {
                 };
                 page_header.dictionary_page_header = Some(dictionary_page_header);
             }
+            Page::SymbolTablePage {
+                table_type,
+                is_compressed,
+                ..
+            } => {
+                page_header.symbol_table_page_header = Some(SymbolTablePageHeader {
+                    r#type: table_type,
+                    is_compressed,
+                });
+            }
         }
         Ok(page_header)
     }
@@ -286,7 +311,7 @@ impl CompressedPage {
             Page::DataPageV2 { buf, .. } => {
                 *buf = new_buffer;
             }
-            Page::DictionaryPage { buf, .. } => {
+            Page::DictionaryPage { buf, .. } | Page::SymbolTablePage { buf, .. } => {
                 *buf = new_buffer;
             }
         }
@@ -356,7 +381,9 @@ impl TryFrom<&crate::file::metadata::thrift::PageHeader> for PageMetadata {
                     is_dict: false,
                 })
             }
-            PageType::DICTIONARY_PAGE => Ok(PageMetadata {
+            // A symbol table page, like a dictionary page, must be read
+            // before the data pages that use it.
+            PageType::DICTIONARY_PAGE | PageType::SYMBOL_TABLE_PAGE => Ok(PageMetadata {
                 num_rows: None,
                 num_levels: None,
                 is_dict: true,
@@ -408,6 +435,9 @@ pub trait PageReader: Iterator<Item = Result<Page>> + Send {
     /// later reaches a dictionary-encoded data page, the reader is asked for
     /// the dictionary through this method, which pays the deferred
     /// decompression exactly once. A chunk skipped end to end never pays it.
+    ///
+    /// A skipped FSST symbol table page is deferred the same way. When a
+    /// chunk has both, each call returns one of them until `Ok(None)`.
     ///
     /// The default implementation returns `Ok(None)`, meaning the reader
     /// never defers.

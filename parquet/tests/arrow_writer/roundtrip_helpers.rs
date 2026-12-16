@@ -184,6 +184,7 @@ impl RoundTripTest {
                     Encoding::PLAIN,
                     Encoding::DELTA_BYTE_ARRAY,
                     Encoding::DELTA_LENGTH_BYTE_ARRAY,
+                    Encoding::FSST,
                 ]
             }
             DataType::Int64

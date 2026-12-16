@@ -155,6 +155,15 @@ where
     }
 }
 
+/// Whether a data page in `encoding` needs the chunk's dictionary or FSST
+/// symbol table page.
+fn decodes_with_auxiliary_page(encoding: Encoding) -> bool {
+    matches!(
+        encoding,
+        Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY | Encoding::FSST
+    )
+}
+
 impl<R, D, V> GenericColumnReader<R, D, V>
 where
     R: RepetitionLevelDecoder,
@@ -449,14 +458,27 @@ where
     /// a dictionary page.
     fn read_dictionary_page(&mut self) -> Result<()> {
         match self.page_reader.get_next_page()? {
-            Some(Page::DictionaryPage {
+            Some(page) if !page.is_data_page() => self.install_auxiliary_page(page),
+            _ => Err(ParquetError::General(
+                "Invalid page. Expecting dictionary page".to_string(),
+            )),
+        }
+    }
+
+    /// Installs a dictionary page or an FSST symbol table page.
+    fn install_auxiliary_page(&mut self, page: Page) -> Result<()> {
+        match page {
+            Page::DictionaryPage {
                 buf,
                 num_values,
                 encoding,
                 is_sorted,
-            }) => self
+            } => self
                 .values_decoder
                 .set_dict(buf, num_values, encoding, is_sorted),
+            Page::SymbolTablePage {
+                buf, table_type, ..
+            } => self.values_decoder.set_symbol_table(buf, table_type),
             _ => Err(ParquetError::General(
                 "Invalid page. Expecting dictionary page".to_string(),
             )),
@@ -466,20 +488,10 @@ where
     /// Installs a dictionary previously deferred by the page reader.
     /// A no-op when nothing was deferred.
     fn install_deferred_dictionary(&mut self) -> Result<()> {
-        match self.page_reader.take_deferred_dictionary()? {
-            Some(Page::DictionaryPage {
-                buf,
-                num_values,
-                encoding,
-                is_sorted,
-            }) => self
-                .values_decoder
-                .set_dict(buf, num_values, encoding, is_sorted),
-            Some(_) => Err(ParquetError::General(
-                "Invalid page. Expecting dictionary page".to_string(),
-            )),
-            None => Ok(()),
+        while let Some(page) = self.page_reader.take_deferred_dictionary()? {
+            self.install_auxiliary_page(page)?;
         }
+        Ok(())
     }
 
     /// Reads a new page and set up the decoders for levels, values or dictionary.
@@ -492,14 +504,8 @@ where
                 Some(current_page) => {
                     match current_page {
                         // 1. Dictionary page: configure dictionary for this page.
-                        Page::DictionaryPage {
-                            buf,
-                            num_values,
-                            encoding,
-                            is_sorted,
-                        } => {
-                            self.values_decoder
-                                .set_dict(buf, num_values, encoding, is_sorted)?;
+                        page @ (Page::DictionaryPage { .. } | Page::SymbolTablePage { .. }) => {
+                            self.install_auxiliary_page(page)?;
                         }
                         // 2. Data page v1
                         Page::DataPage {
@@ -510,10 +516,7 @@ where
                             rep_level_encoding,
                             statistics: _,
                         } => {
-                            if matches!(
-                                encoding,
-                                Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY
-                            ) {
+                            if decodes_with_auxiliary_page(encoding) {
                                 self.install_deferred_dictionary()?;
                             }
                             self.num_buffered_values = num_values as _;
@@ -601,10 +604,7 @@ where
                             is_compressed: _,
                             statistics: _,
                         } => {
-                            if matches!(
-                                encoding,
-                                Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY
-                            ) {
+                            if decodes_with_auxiliary_page(encoding) {
                                 self.install_deferred_dictionary()?;
                             }
                             if num_nulls > num_values {

@@ -1012,7 +1012,8 @@ mod arrow_tests {
                     crate::basic::PageType::DICTIONARY_PAGE => {
                         info.has_dictionary_page = true;
                     }
-                    crate::basic::PageType::INDEX_PAGE => {}
+                    crate::basic::PageType::INDEX_PAGE
+                    | crate::basic::PageType::SYMBOL_TABLE_PAGE => {}
                 }
             }
             result.push(info);

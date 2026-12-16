@@ -196,11 +196,13 @@ impl<P: Iterator<Item = Page> + Send> PageReader for InMemoryPageReader<P> {
                     num_levels: Some(*num_values as _),
                     is_dict: false,
                 })),
-                Page::DictionaryPage { .. } => Ok(Some(PageMetadata {
-                    num_rows: None,
-                    num_levels: None,
-                    is_dict: true,
-                })),
+                Page::DictionaryPage { .. } | Page::SymbolTablePage { .. } => {
+                    Ok(Some(PageMetadata {
+                        num_rows: None,
+                        num_levels: None,
+                        is_dict: true,
+                    }))
+                }
             }
         } else {
             Ok(None)
@@ -316,7 +318,9 @@ mod tests {
                             assert!(!datapage_v2);
                             assert_eq!(num_values, num_levels);
                         }
-                        Page::DictionaryPage { .. } => unreachable!(),
+                        Page::DictionaryPage { .. } | Page::SymbolTablePage { .. } => {
+                            unreachable!()
+                        }
                     }
                 }
             }
